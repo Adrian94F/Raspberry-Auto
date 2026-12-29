@@ -1,0 +1,22 @@
+[Unit]
+Description=AAscreen Bluetooth pairing agent
+Requires=bluetooth.service
+After=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+Type=simple
+User=aascreen
+Group=aascreen
+ExecStart=/opt/aascreen/bin/aascreen-bt agent --config /etc/aascreen/aascreen.conf
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=bluetooth.target

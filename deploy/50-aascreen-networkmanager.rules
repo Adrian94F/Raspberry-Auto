@@ -1,0 +1,6 @@
+// Lets the AAscreen service join and leave the car's Wi-Fi through NetworkManager.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "aascreen" && action.id.indexOf("org.freedesktop.NetworkManager.") == 0) {
+        return polkit.Result.YES;
+    }
+});

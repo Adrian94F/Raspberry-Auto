@@ -1,0 +1,122 @@
+package projection
+
+import aap_protobuf.service.media.sink.message.VideoCodecResolutionTypeOuterClass.VideoCodecResolutionType
+import net.prototux.aare.aap.wireless.JoinResult
+import net.prototux.aare.aap.wireless.WifiCredentials
+import net.prototux.aare.aap.wireless.WifiSecurity
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.nio.file.Files
+import java.nio.file.Path
+
+class WirelessTest {
+    private fun credentials(security: WifiSecurity, bssid: String? = "AA:BB:CC:DD:EE:FF") =
+        WifiCredentials("Kia AA", "s3cret pass", bssid, security, 8, 0)
+
+    @get:Rule val temp = TemporaryFolder()
+
+    private fun tempDir(): Path = temp.newFolder().toPath()
+
+    @Test fun parsesConfig() {
+        val config = WirelessConfig.parse(
+            """
+            # car to connect to
+            CAR_BT_NAME="Kia Rio = 2021"
+            CAR_BT_ADDRESS=
+            PHONE_NAME='Pi phone'
+            VIDEO_RESOLUTION=800x480
+            BT_DISCOVERABLE=auto
+            """.trimIndent().replace("\n", "\r\n"),
+        )
+        assertEquals("Kia Rio = 2021", config.carName)
+        assertNull(config.carAddress)
+        assertEquals("Pi phone", config.phoneName)
+        assertEquals(VideoCodecResolutionType.VIDEO_800x480, config.resolution)
+        assertEquals("wlan0", config.wifiInterface)
+        assertEquals(Path.of("/var/lib/aascreen"), config.stateDir)
+    }
+
+    @Test fun acceptsTheShippedConfigTemplate() {
+        val template = Files.readString(Path.of("../deploy/aascreen.conf"))
+        assertThrows(IllegalArgumentException::class.java) { WirelessConfig.parse(template) }
+        val config = WirelessConfig.parse(template.replace("CAR_BT_NAME=\"\"", "CAR_BT_NAME=\"Kia Rio\""))
+        assertEquals("Kia Rio", config.carName)
+        assertEquals(Path.of("/opt/aascreen/bin/aascreen-bt"), config.btHelper)
+    }
+
+    @Test fun rejectsInvalidConfig() {
+        for (text in listOf("", "CAR_BT_NAME=\"\"", "CAR_BT_NAME=x\nCAR_NAME=y", "CAR_BT_NAME=x\nCAR_BT_NAME=y",
+                "CAR_BT_ADDRESS=AA:BB", "CAR_BT_NAME=x\nVIDEO_RESOLUTION=640x480", "CAR_BT_NAME=x\nWIFI_INTERFACE=wlan0;reboot",
+                "CAR_BT_NAME")) {
+            assertThrows(text, IllegalArgumentException::class.java) { WirelessConfig.parse(text) }
+        }
+    }
+
+    @Test fun picksVideoConfigurationByResolution() {
+        val offered = listOf(VideoCodecResolutionType.VIDEO_800x480, VideoCodecResolutionType.VIDEO_1280x720)
+        assertEquals(1, chooseVideoConfiguration(offered, listOf(0), VideoCodecResolutionType.VIDEO_1280x720))
+        assertEquals(0, chooseVideoConfiguration(offered, listOf(0), VideoCodecResolutionType.VIDEO_1920x1080))
+        assertEquals(1, chooseVideoConfiguration(offered, listOf(1), null))
+    }
+
+    @Test fun keepsPinsAcrossInstances() {
+        val file = tempDir().resolve("pins")
+        FilePinStore(file).add("AA:BB:CC:DD:EE:FF", "abc")
+        FilePinStore(file).add("AA:BB:CC:DD:EE:FF", "def")
+        assertEquals(setOf("abc", "def"), FilePinStore(file).get("AA:BB:CC:DD:EE:FF"))
+        assertEquals(emptySet<String>(), FilePinStore(file).get("other"))
+    }
+
+    @Test fun createsWifiProfilesWithoutThePassword() {
+        val wpa3 = CarWifi.addCommand("wlan1", credentials(WifiSecurity.WPA3_PERSONAL))!!
+        assertFalse(wpa3.any { "s3cret" in it })
+        assertEquals("sae", wpa3[wpa3.indexOf("802-11-wireless-security.key-mgmt") + 1])
+        assertEquals("AA:BB:CC:DD:EE:FF", wpa3[wpa3.indexOf("802-11-wireless.bssid") + 1])
+        assertEquals("wlan1", wpa3[wpa3.indexOf("ifname") + 1])
+        val open = CarWifi.addCommand("wlan0", credentials(WifiSecurity.OPEN, bssid = null))!!
+        assertFalse(open.any { it.startsWith("802-11-wireless-security") || it == "802-11-wireless.bssid" })
+        assertNull(CarWifi.addCommand("wlan0", credentials(WifiSecurity.UNSUPPORTED)))
+    }
+
+    @Test fun joinsWifiWithTemporaryPasswordFile() {
+        val dir = tempDir()
+        val commands = mutableListOf<List<String>>()
+        var secret: String? = null
+        val wifi = CarWifi("wlan0", dir) { command ->
+            commands += command
+            val file = command.indexOf("passwd-file").takeIf { it >= 0 }?.let { Path.of(command[it + 1]) }
+            if (file != null) secret = Files.readString(file)
+            CarWifi.CommandResult(0, if ("show" in command) "192.168.50.7/24 | 10.0.0.2/8\n192.168.50.1" else "")
+        }
+        val joined = wifi.join(credentials(WifiSecurity.WPA2_PERSONAL)) as JoinResult.Joined
+        assertEquals("192.168.50.7", joined.localAddress)
+        assertEquals("192.168.50.1", joined.gateway)
+        assertEquals("802-11-wireless-security.psk:s3cret pass\n", secret)
+        assertFalse(commands.flatten().any { "s3cret" in it })
+        Files.list(dir).use { assertEquals(0L, it.count()) }
+    }
+
+    @Test fun reportsWifiFailure() {
+        val wifi = CarWifi("wlan0", tempDir()) { command -> CarWifi.CommandResult(if ("up" in command) 4 else 0, "no network") }
+        assertTrue(wifi.join(credentials(WifiSecurity.WPA2_PERSONAL)) is JoinResult.Failed)
+    }
+
+    @Test fun parsesHelperStatusLine() {
+        assertEquals("AA:BB:CC:DD:EE:FF" to "B8:27:EB:00:11:22", BluetoothLink.connectedLine("CONNECTED aa:bb:cc:dd:ee:ff B8:27:EB:00:11:22"))
+        assertNull(BluetoothLink.connectedLine("Scanning for Kia"))
+        assertNull(BluetoothLink.connectedLine("CONNECTED AA:BB B8:27:EB:00:11:22"))
+    }
+
+    @Test fun wirelessOptionStandsAlone() {
+        assertEquals(Path.of("/etc/aascreen/aascreen.conf"), parseOptions(arrayOf("--wireless", "/etc/aascreen/aascreen.conf")).wireless)
+        assertThrows(IllegalArgumentException::class.java) { parseOptions(arrayOf("--wireless", "a.conf", "--port", "5277")) }
+    }
+
+    @Test fun generatesPhoneIdentityOnce() {
+        val dir = tempDir()
+        val first = Credentials.phoneIdentity(dir)
+        assertEquals(first.certificate, Credentials.phoneIdentity(dir).certificate)
+    }
+}

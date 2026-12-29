@@ -1,15 +1,10 @@
 package projection
 
-import aap_protobuf.service.control.message.ServiceDiscoveryResponseOuterClass.ServiceDiscoveryResponse
-import aap_protobuf.service.inputsource.message.InputReportOuterClass.InputReport
 import aap_protobuf.service.inputsource.message.PointerActionOuterClass.PointerAction
 import aap_protobuf.service.media.shared.message.AudioConfigurationOuterClass.AudioConfiguration
 import aap_protobuf.service.media.sink.message.AudioStreamTypeOuterClass.AudioStreamType
-import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
 import net.prototux.aare.aap.*
 import net.prototux.aare.aap.cert.SelfSignedCertificate
-import net.prototux.aare.aap.channels.InputChannel
-import net.prototux.aare.aap.channels.VideoChannel
 import net.prototux.aare.headunit.HeadUnit
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -27,11 +22,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
-private const val USAGE = "Usage: --init-credentials <directory> | [--simulator | --video <file>] [--port <1-65535>] [--credentials <directory>] [--output <file>] [--touch <x>,<y>]"
+private const val USAGE = "Usage: --init-credentials <directory> | --wireless <config file> | [--simulator | --video <file>] [--port <1-65535>] [--credentials <directory>] [--output <file>] [--touch <x>,<y>]"
 
 data class Options(
     val init: Path?, val video: Path?, val simulator: Boolean, val port: Int,
-    val credentials: Path, val output: Path?, val touch: Pair<Int, Int>?
+    val credentials: Path, val output: Path?, val touch: Pair<Int, Int>?,
+    val wireless: Path? = null,
 )
 
 fun parseOptions(args: Array<String>): Options {
@@ -42,6 +38,7 @@ fun parseOptions(args: Array<String>): Options {
     var credentials = Path.of("simulator-credentials")
     var output: Path? = null
     var touch: Pair<Int, Int>? = null
+    var wireless: Path? = null
     val seen = mutableSetOf<String>()
     var i = 0
     while (i < args.size) {
@@ -53,6 +50,7 @@ fun parseOptions(args: Array<String>): Options {
         }
         when (flag) {
             "--init-credentials" -> init = Path.of(value())
+            "--wireless" -> wireless = Path.of(value())
             "--video" -> video = Path.of(value())
             "--simulator" -> simulator = true
             "--port" -> port = value().toIntOrNull()?.takeIf { it in 1..65535 }
@@ -70,12 +68,15 @@ fun parseOptions(args: Array<String>): Options {
             else -> throw IllegalArgumentException("unknown option $flag")
         }
     }
-    if (init != null) require(seen.size == 1) { "--init-credentials cannot be combined with other options" }
-    else {
-        require(simulator.xor(video != null)) { "specify exactly one of --simulator and --video" }
-        require(simulator || (output == null && touch == null)) { "--output and --touch require --simulator" }
+    when {
+        init != null -> require(seen.size == 1) { "--init-credentials cannot be combined with other options" }
+        wireless != null -> require(seen.size == 1) { "--wireless cannot be combined with other options" }
+        else -> {
+            require(simulator.xor(video != null)) { "specify exactly one of --simulator and --video" }
+            require(simulator || (output == null && touch == null)) { "--output and --touch require --simulator" }
+        }
     }
-    return Options(init, video, simulator, port, credentials, output, touch)
+    return Options(init, video, simulator, port, credentials, output, touch, wireless)
 }
 
 fun main(args: Array<String>) {
@@ -84,7 +85,8 @@ fun main(args: Array<String>) {
         if (opts.init != null) {
             Credentials.create(opts.init)
             println("Created simulator identities in ${opts.init}; protect the private keys.")
-        } else if (opts.simulator) runSimulator(opts) else runPhone(opts)
+        } else if (opts.wireless != null) Wireless.run(opts.wireless)
+        else if (opts.simulator) runSimulator(opts) else runPhone(opts)
     } catch (e: Exception) {
         System.err.println("Error: ${e.message ?: e.javaClass.simpleName}")
         System.err.println(USAGE)
@@ -100,14 +102,24 @@ object Credentials {
         val posix = Files.getFileStore(dir.toAbsolutePath().parent).supportsFileAttributeView("posix")
         if (posix) Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
         else Files.createDirectory(dir)
-        for (role in listOf("phone", "headunit")) {
-            val generated = SelfSignedCertificate.generate("AAscreen simulator $role")
-            Files.write(dir.resolve("$role.crt"), generated.certificate.encoded, StandardOpenOption.CREATE_NEW)
-            val key = dir.resolve("$role.key")
-            if (posix) Files.createFile(key, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
-            else Files.createFile(key)
-            Files.write(key, generated.keyPair.private.encoded)
+        for (role in listOf("phone", "headunit")) writeRole(dir, role, "AAscreen simulator $role", posix)
+    }
+
+    /** The wireless phone identity in [dir], generated on first use; existing keys are kept. */
+    fun phoneIdentity(dir: Path): PhoneIdentity {
+        if (!Files.exists(dir.resolve("phone.crt"))) {
+            writeRole(dir, "phone", "AAscreen phone", Files.getFileStore(dir).supportsFileAttributeView("posix"))
         }
+        return identity(dir, "phone")
+    }
+
+    private fun writeRole(dir: Path, role: String, commonName: String, posix: Boolean) {
+        val generated = SelfSignedCertificate.generate(commonName)
+        val key = dir.resolve("$role.key")
+        if (posix) Files.createFile(key, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+        else Files.createFile(key)
+        Files.write(key, generated.keyPair.private.encoded)
+        Files.write(dir.resolve("$role.crt"), generated.certificate.encoded, StandardOpenOption.CREATE_NEW)
     }
 
     fun certificate(dir: Path, role: String): X509Certificate =
@@ -127,11 +139,15 @@ object Credentials {
     fun pins(cert: X509Certificate, name: String) = MemoryPinStore().apply { add(name, fingerprint(cert)) }
 }
 
-private fun runPhone(opts: Options) {
-    val file = requireNotNull(opts.video)
+/** Loads a looped Annex-B H.264 stream (see the README for its restrictions). */
+fun loadVideo(file: Path): AnnexB.Units {
     val size = Files.size(file)
     require(size in 1..(64L * 1024 * 1024)) { "video must be 1 byte to 64 MiB" }
-    val units = AnnexB.accessUnits(Files.readAllBytes(file))
+    return AnnexB.accessUnits(Files.readAllBytes(file))
+}
+
+private fun runPhone(opts: Options) {
+    val units = loadVideo(requireNotNull(opts.video))
     val identity = Credentials.identity(opts.credentials, "phone")
     val pins = Credentials.pins(Credentials.certificate(opts.credentials, "headunit"), "headunit")
     println("Loaded ${units.frames.size} frames; looping at 30 fps")
@@ -140,63 +156,10 @@ private fun runPhone(opts: Options) {
         while (true) {
             val socket = server.accept()
             println("Head unit connected")
-            val done = CountDownLatch(1)
-            val focused = AtomicBoolean(false)
-            val closed = AtomicBoolean(false)
-            var video: VideoChannel? = null
-            val session = AapSession(SocketTransport(socket), identity, PhoneDescription("AAscreen", "AAscreen"),
-                object : AapSession.Callbacks {
-                    override fun onServiceDiscovery(session: AapSession, response: ServiceDiscoveryResponse): List<ServiceChannel> =
-                        response.channelsList.mapNotNull { service ->
-                            when {
-                                service.hasMediaSinkService() && service.mediaSinkService.videoConfigsCount > 0 ->
-                                    VideoChannel(service, object : VideoChannel.Listener {
-                                        override fun chooseConfiguration(configs: List<VideoConfiguration>, preferred: List<Int>) = preferred.firstOrNull() ?: 0
-                                        override fun onVideoStart(index: Int, config: VideoConfiguration) {
-                                            video?.sendCodecConfig(units.config, 0, units.config.size)
-                                        }
-                                        override fun onVideoFocus(projected: Boolean) {
-                                            focused.set(projected)
-                                            println("Video focus: ${if (projected) "PROJECTED" else "NATIVE"}")
-                                        }
-                                        override fun onKeyFrameNeeded() { println("Video key frame requested") }
-                                    }).also { video = it }
-                                service.hasInputSourceService() -> InputChannel(service, object : InputChannel.Listener {
-                                    override fun onInput(report: InputReport) { println("Input: ${report.toString().replace('\n', ' ')}") }
-                                })
-                                else -> null
-                            }
-                        }
-                    override fun onRunning(session: AapSession) { println("Session RUNNING") }
-                    override fun onClosed(session: AapSession, reason: String, error: Throwable?) {
-                        println("Session closed: $reason${error?.let { ": ${it.message}" } ?: ""}")
-                        closed.set(true)
-                        done.countDown()
-                    }
-                }, options = SessionOptions(pins = pins, peerKey = "headunit"))
-            val worker = Thread({
-                var index = 0
-                var active = false
-                val start = System.nanoTime()
-                while (!closed.get()) {
-                    if (focused.get() && video != null) {
-                        if (!active) {
-                            index = 0
-                            video?.sendCodecConfig(units.config, 0, units.config.size)
-                            active = true
-                        }
-                        val frame = units.frames[index++ % units.frames.size]
-                        val buffer = ByteArray(frame.data.size + 10)
-                        frame.data.copyInto(buffer, 10)
-                        video?.sendFrame(buffer, 10, frame.data.size, (System.nanoTime() - start) / 1000, frame.key) {}
-                        Thread.sleep(33)
-                    } else { active = false; Thread.sleep(20) }
-                }
-            }, "video-source").apply { isDaemon = true }
-            session.start()
-            worker.start()
-            done.await()
-            worker.join()
+            val projection = Projection(SocketTransport(socket), identity, PhoneDescription("AAscreen", "AAscreen"),
+                SessionOptions(pins = pins, peerKey = "headunit"), units)
+            projection.start()
+            projection.await()
         }
     }
 }

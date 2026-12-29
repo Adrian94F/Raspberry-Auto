@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Bluetooth side of AAscreen's wireless Android Auto mode, through BlueZ over D-Bus.
+
+  agent    Keeps the adapter powered, named and pairable as a phone, discoverable while no car is
+           paired (BT_DISCOVERABLE), and confirms pairing only with the configured car.
+  check    Validates the config file.
+  connect  Finds the configured car (by CAR_BT_ADDRESS, else by its Bluetooth name CAR_BT_NAME),
+           pairs if needed, connects (hands-free), opens the car's Android Auto wireless RFCOMM
+           service and relays it over stdin/stdout. Status goes to stderr; the line
+           "CONNECTED <car address> <adapter address>" precedes the relayed data.
+
+Requires python3-dbus and python3-gi. Shares its KEY=VALUE config file with the Kotlin app.
+"""
+
+import argparse
+import os
+import re
+import sys
+import threading
+
+AA_WIRELESS_UUID = "4de17a00-52cb-11e6-bdf4-0800200c9a66"
+BLUEZ = "org.bluez"
+ADAPTER = "org.bluez.Adapter1"
+DEVICE = "org.bluez.Device1"
+AGENT = "org.bluez.Agent1"
+PROFILE = "org.bluez.Profile1"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
+AGENT_PATH = "/net/aascreen/agent"
+PROFILE_PATH = "/net/aascreen/aawireless"
+
+KEYS = {
+    "CAR_BT_NAME", "CAR_BT_ADDRESS", "PHONE_NAME", "BT_DISCOVERABLE", "BT_PIN", "BT_SCAN_SECONDS",
+    "WIFI_INTERFACE", "VIDEO", "VIDEO_RESOLUTION", "STATE_DIR", "BT_HELPER", "RETRY_SECONDS",
+}
+DEFAULTS = {"PHONE_NAME": "AAscreen", "BT_DISCOVERABLE": "auto", "BT_PIN": "0000", "BT_SCAN_SECONDS": "30"}
+MAC = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+
+EXIT_NOT_FOUND = 2
+EXIT_PAIRING = 3
+EXIT_CONNECT = 4
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def parse_config(text):
+    """KEY=VALUE lines, as the Kotlin WirelessConfig parses them; returns validated settings."""
+    values = {}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not separator or not key:
+            raise ValueError(f"config line {number}: expected KEY=VALUE")
+        if key not in KEYS:
+            raise ValueError(f"config line {number}: unknown key {key}")
+        if key in values:
+            raise ValueError(f"config line {number}: duplicate key {key}")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    config = dict(DEFAULTS)
+    config.update({key: value for key, value in values.items() if value})
+    if not config.get("CAR_BT_NAME") and not config.get("CAR_BT_ADDRESS"):
+        raise ValueError("set CAR_BT_NAME (or CAR_BT_ADDRESS) in the config")
+    if config.get("CAR_BT_ADDRESS") and not MAC.match(config["CAR_BT_ADDRESS"]):
+        raise ValueError("CAR_BT_ADDRESS must look like AA:BB:CC:DD:EE:FF")
+    if config["BT_DISCOVERABLE"] not in ("auto", "always", "never"):
+        raise ValueError("BT_DISCOVERABLE must be auto, always or never")
+    if not re.fullmatch(r"\S{1,16}", config["BT_PIN"]):
+        raise ValueError("BT_PIN must be 1 to 16 characters without spaces")
+    if not config["BT_SCAN_SECONDS"].isdigit() or not 5 <= int(config["BT_SCAN_SECONDS"]) <= 300:
+        raise ValueError("BT_SCAN_SECONDS must be 5..300")
+    return config
+
+
+def describe(config):
+    return config.get("CAR_BT_ADDRESS") or f'"{config["CAR_BT_NAME"]}"'
+
+
+def device_matches(properties, config):
+    """Whether a BlueZ Device1 is the configured car: by address if one is set, else by exact name."""
+    address = config.get("CAR_BT_ADDRESS")
+    if address:
+        return str(properties.get("Address", "")).upper() == address.upper()
+    return config["CAR_BT_NAME"] in (str(properties.get("Name", "")), str(properties.get("Alias", "")))
+
+
+def relay(link_fd, input_fd=0, output_fd=1):
+    """Copies between the RFCOMM socket and stdin/stdout until either side ends."""
+    # BlueZ hands over its connected socket in non-blocking mode; a read before the car speaks would fail.
+    os.set_blocking(link_fd, True)
+    done = threading.Event()
+
+    def pump(source, target):
+        try:
+            while True:
+                data = os.read(source, 4096)
+                if not data:
+                    break
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(target, view):]
+        except OSError as error:
+            log(f"Link ended: {error}")
+        finally:
+            done.set()
+
+    for source, target in ((input_fd, link_fd), (link_fd, output_fd)):
+        threading.Thread(target=pump, args=(source, target), daemon=True).start()
+    done.wait()
+
+
+class Bluez:
+    """Small helpers over the system bus; imports D-Bus lazily so the parsing above stays testable."""
+
+    def __init__(self):
+        import dbus
+        import dbus.mainloop.glib
+        import dbus.service
+        from gi.repository import GLib
+
+        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+        self.dbus = dbus
+        self.GLib = GLib
+        self.bus = dbus.SystemBus()
+        self.loop = GLib.MainLoop()
+
+    def objects(self):
+        return self.dbus.Interface(self.bus.get_object(BLUEZ, "/"), OBJECT_MANAGER).GetManagedObjects()
+
+    def adapter(self):
+        for path, interfaces in self.objects().items():
+            if ADAPTER in interfaces:
+                return str(path), interfaces[ADAPTER]
+        raise SystemExit("No Bluetooth adapter found (is bluetooth.service running and not rfkill-blocked?)")
+
+    def devices(self, adapter_path):
+        for path, interfaces in self.objects().items():
+            if DEVICE in interfaces and str(path).startswith(adapter_path + "/"):
+                yield str(path), interfaces[DEVICE]
+
+    def find_car(self, adapter_path, config):
+        for path, properties in self.devices(adapter_path):
+            if device_matches(properties, config):
+                return path, properties
+        return None
+
+    def device_properties(self, path):
+        return self.dbus.Interface(self.bus.get_object(BLUEZ, path), PROPERTIES).GetAll(DEVICE)
+
+    def set(self, path, interface, name, value):
+        self.dbus.Interface(self.bus.get_object(BLUEZ, path), PROPERTIES).Set(interface, name, value)
+
+    def call(self, method, *args, timeout):
+        """Calls a D-Bus method while the main loop runs, so BlueZ can call back into this process."""
+        result = {}
+
+        def ok(*_):
+            result["ok"] = True
+            self.loop.quit()
+
+        def failed(error):
+            result["error"] = error
+            self.loop.quit()
+
+        method(*args, reply_handler=ok, error_handler=failed, timeout=timeout)
+        self.loop.run()
+        if "error" in result:
+            raise result["error"]
+
+    def wait_for(self, check, seconds):
+        """Runs the main loop until check() returns something truthy (polled every second) or time runs out."""
+        found = check()
+        if found:
+            return found
+        state = {}
+
+        def poll():
+            value = check()
+            if not value:
+                return True
+            state["value"] = value
+            self.loop.quit()
+            return False
+
+        def give_up():
+            state["expired"] = True
+            self.loop.quit()
+            return False
+
+        poller = self.GLib.timeout_add_seconds(1, poll)
+        timer = self.GLib.timeout_add_seconds(seconds, give_up)
+        self.loop.run()
+        if "value" not in state:
+            self.GLib.source_remove(poller)
+        if "expired" not in state:
+            self.GLib.source_remove(timer)
+        return state.get("value")
+
+
+def run_agent(config):
+    bluez = Bluez()
+    dbus = bluez.dbus
+
+    class Rejected(dbus.DBusException):
+        _dbus_error_name = "org.bluez.Error.Rejected"
+
+    def check(device):
+        properties = bluez.device_properties(device)
+        if device_matches(properties, config):
+            return properties
+        log(f"Rejected {properties.get('Alias', device)} ({properties.get('Address', '?')}): not the configured car {describe(config)}")
+        raise Rejected("not the configured car")
+
+    class Agent(dbus.service.Object):
+        @dbus.service.method(AGENT, in_signature="", out_signature="")
+        def Release(self):
+            log("Agent released")
+
+        @dbus.service.method(AGENT, in_signature="os", out_signature="")
+        def AuthorizeService(self, device, uuid):
+            check(device)
+
+        @dbus.service.method(AGENT, in_signature="o", out_signature="s")
+        def RequestPinCode(self, device):
+            check(device)
+            log("Car asked for a PIN; answering BT_PIN")
+            return config["BT_PIN"]
+
+        @dbus.service.method(AGENT, in_signature="o", out_signature="u")
+        def RequestPasskey(self, device):
+            check(device)
+            if not config["BT_PIN"].isdigit():
+                raise Rejected("BT_PIN is not numeric")
+            return dbus.UInt32(int(config["BT_PIN"]))
+
+        @dbus.service.method(AGENT, in_signature="ouq", out_signature="")
+        def DisplayPasskey(self, device, passkey, entered):
+            log(f"Passkey {passkey:06d}")
+
+        @dbus.service.method(AGENT, in_signature="os", out_signature="")
+        def DisplayPinCode(self, device, pincode):
+            log(f"PIN {pincode}")
+
+        @dbus.service.method(AGENT, in_signature="ou", out_signature="")
+        def RequestConfirmation(self, device, passkey):
+            properties = check(device)
+            log(f"Pairing with {properties.get('Alias')}: passkey {passkey:06d}, confirm the same number on the car")
+
+        @dbus.service.method(AGENT, in_signature="o", out_signature="")
+        def RequestAuthorization(self, device):
+            check(device)
+
+        @dbus.service.method(AGENT, in_signature="", out_signature="")
+        def Cancel(self):
+            log("Pairing cancelled")
+
+    adapter_path, _ = bluez.adapter()
+    Agent(bluez.bus, AGENT_PATH)
+    manager = dbus.Interface(bluez.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.AgentManager1")
+    manager.RegisterAgent(AGENT_PATH, "DisplayYesNo")
+    manager.RequestDefaultAgent(AGENT_PATH)
+    bluez.set(adapter_path, ADAPTER, "Powered", dbus.Boolean(True))
+    bluez.set(adapter_path, ADAPTER, "Alias", dbus.String(config["PHONE_NAME"]))
+    bluez.set(adapter_path, ADAPTER, "PairableTimeout", dbus.UInt32(0))
+    bluez.set(adapter_path, ADAPTER, "Pairable", dbus.Boolean(True))
+    bluez.set(adapter_path, ADAPTER, "DiscoverableTimeout", dbus.UInt32(0))
+    state = {"visible": None}
+
+    def update():
+        paired = False
+        for path, properties in bluez.devices(adapter_path):
+            if properties.get("Paired") and device_matches(properties, config):
+                paired = True
+                if not properties.get("Trusted"):
+                    bluez.set(path, DEVICE, "Trusted", dbus.Boolean(True))
+                    log(f"Trusted the paired car {properties.get('Alias')} ({properties.get('Address')})")
+        mode = config["BT_DISCOVERABLE"]
+        visible = mode == "always" or (mode == "auto" and not paired)
+        if visible != state["visible"]:
+            bluez.set(adapter_path, ADAPTER, "Discoverable", dbus.Boolean(visible))
+            state["visible"] = visible
+            log(f'"{config["PHONE_NAME"]}" is {"visible for pairing" if visible else "hidden (car paired)"}; '
+                f"pairing accepted only from {describe(config)}")
+
+    def bluez_owner(owner):
+        if not owner and state["visible"] is not None:
+            log("bluetoothd went away; exiting so the service restarts")
+            bluez.loop.quit()
+
+    def device_changed(interface, changed, invalidated):
+        if interface == DEVICE and ("Paired" in changed or "Trusted" in changed):
+            update()
+
+    bluez.bus.add_signal_receiver(device_changed, signal_name="PropertiesChanged", dbus_interface=PROPERTIES, bus_name=BLUEZ)
+    bluez.bus.add_signal_receiver(lambda *_: update(), signal_name="InterfacesRemoved", dbus_interface=OBJECT_MANAGER, bus_name=BLUEZ)
+    update()
+    bluez.bus.watch_name_owner(BLUEZ, bluez_owner)
+    bluez.loop.run()
+    return 1
+
+
+def run_connect(config):
+    bluez = Bluez()
+    dbus = bluez.dbus
+    link = {}
+
+    class Profile(dbus.service.Object):
+        @dbus.service.method(PROFILE, in_signature="", out_signature="")
+        def Release(self):
+            pass
+
+        @dbus.service.method(PROFILE, in_signature="oha{sv}", out_signature="")
+        def NewConnection(self, device, fd, properties):
+            link["fd"] = fd.take()
+
+        @dbus.service.method(PROFILE, in_signature="o", out_signature="")
+        def RequestDisconnection(self, device):
+            fd = link.pop("fd", None)
+            if fd is not None:
+                os.close(fd)
+
+    adapter_path, adapter = bluez.adapter()
+    Profile(bluez.bus, PROFILE_PATH)
+    profiles = dbus.Interface(bluez.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.ProfileManager1")
+    profiles.RegisterProfile(PROFILE_PATH, AA_WIRELESS_UUID, {
+        "Name": "AAscreen Android Auto wireless",
+        "Role": "client",
+        "RequireAuthentication": dbus.Boolean(True),
+        "RequireAuthorization": dbus.Boolean(False),
+        "AutoConnect": dbus.Boolean(False),
+    })
+
+    car = bluez.find_car(adapter_path, config)
+    if car is None:
+        seconds = int(config["BT_SCAN_SECONDS"])
+        log(f"Scanning {seconds} s for the car {describe(config)} (put the car in Bluetooth pairing mode)")
+        scanner = dbus.Interface(bluez.bus.get_object(BLUEZ, adapter_path), ADAPTER)
+        try:
+            scanner.SetDiscoveryFilter({"Transport": "bredr"})
+        except dbus.DBusException:
+            pass
+        scanner.StartDiscovery()
+        try:
+            car = bluez.wait_for(lambda: bluez.find_car(adapter_path, config), seconds)
+        finally:
+            try:
+                scanner.StopDiscovery()
+            except dbus.DBusException:
+                pass
+    if car is None:
+        log(f"Car {describe(config)} not found")
+        return EXIT_NOT_FOUND
+    path, properties = car
+    address = str(properties["Address"])
+    device = bluez.bus.get_object(BLUEZ, path)
+    methods = dbus.Interface(device, DEVICE)
+
+    if not properties.get("Paired"):
+        log(f"Pairing with {properties.get('Alias')} ({address}); confirm the code on the car")
+        try:
+            bluez.call(methods.Pair, timeout=90)
+        except dbus.DBusException as error:
+            log(f"Pairing failed: {error.get_dbus_message()}")
+            return EXIT_PAIRING
+    bluez.set(path, DEVICE, "Trusted", dbus.Boolean(True))
+
+    if not bluez.device_properties(path).get("Connected"):
+        log("Connecting the car's hands-free profile")
+        try:
+            bluez.call(methods.Connect, timeout=30)
+        except dbus.DBusException as error:
+            log(f"Hands-free connection failed ({error.get_dbus_message()}); trying Android Auto anyway")
+
+    uuids = [str(uuid).lower() for uuid in bluez.device_properties(path).get("UUIDs", [])]
+    if AA_WIRELESS_UUID not in uuids:
+        log("The car does not list the Android Auto wireless service yet (is wireless Android Auto enabled in the car?)")
+    log("Connecting to the car's Android Auto wireless service")
+    try:
+        bluez.call(methods.ConnectProfile, AA_WIRELESS_UUID, timeout=45)
+    except dbus.DBusException as error:
+        log(f"Android Auto connection failed: {error.get_dbus_message()}")
+        return EXIT_CONNECT
+    if "fd" not in link and not bluez.wait_for(lambda: "fd" in link, 5):
+        log("BlueZ connected but handed over no socket")
+        return EXIT_CONNECT
+
+    log(f"CONNECTED {address.upper()} {str(adapter['Address']).upper()}")
+    relay(link["fd"])
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("agent", "connect", "check"))
+    parser.add_argument("--config", default="/etc/aascreen/aascreen.conf")
+    args = parser.parse_args(argv)
+    try:
+        with open(args.config, encoding="utf-8") as file:
+            config = parse_config(file.read())
+    except (OSError, ValueError) as error:
+        log(f"Config error: {error}")
+        return 1
+    if args.command == "check":
+        log(f"Config OK: car {describe(config)}, visible as \"{config['PHONE_NAME']}\", discoverable {config['BT_DISCOVERABLE']}")
+        return 0
+    return run_agent(config) if args.command == "agent" else run_connect(config)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

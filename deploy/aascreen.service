@@ -1,0 +1,25 @@
+[Unit]
+Description=AAscreen wireless Android Auto projection
+Wants=aascreen-bt-agent.service NetworkManager.service
+After=aascreen-bt-agent.service NetworkManager.service network.target
+
+[Service]
+Type=simple
+User=aascreen
+Group=aascreen
+Environment="JAVA_OPTS=-Xmx256m -XX:+UseSerialGC"
+ExecStart=/opt/aascreen/app/bin/app --wireless /etc/aascreen/aascreen.conf
+WorkingDirectory=/var/lib/aascreen
+StateDirectory=aascreen
+StateDirectoryMode=0700
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
