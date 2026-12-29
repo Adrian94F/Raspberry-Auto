@@ -15,6 +15,19 @@ are for Linux; use `gradlew.bat` instead of `sh ./gradlew` on Windows.
 ### Raspberry Pi OS (Bash)
 
 Use the 64-bit Raspberry Pi OS (`uname -m` should report `aarch64`) and JDK 21.
+Run the dependency installer from the project root:
+
+```bash
+bash ./install-dependencies.sh
+```
+
+The script installs JDK 21, Git, curl, unzip and Python 3, then downloads the exact
+Gradle version configured by the wrapper. On Raspberry Pi OS releases whose base APT
+repository does not contain OpenJDK 21, it installs Temurin 21 from the signed
+Adoptium repository. No separate system Gradle installation is needed. It supports
+APT, DNF, Zypper, Pacman, APK and Homebrew. To verify dependencies without changing
+the system, run `bash ./install-dependencies.sh --check-only`.
+
 The Gradle build downloads a native `protoc`; its configured release does not provide a
 32-bit ARM binary. Building and running on a Raspberry Pi have not yet been verified.
 Copy the project, including `tests/test-pattern.h264`, to the Pi and run these commands
