@@ -1,0 +1,6 @@
+.gradle/
+.kotlin/
+**/build/
+simulator-credentials/
+*.h264
+!tests/test-pattern.h264
