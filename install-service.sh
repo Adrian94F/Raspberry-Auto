@@ -15,6 +15,9 @@ POLKIT_RULE=/etc/polkit-1/rules.d/50-aascreen-networkmanager.rules
 WIREPLUMBER_LUA=/etc/wireplumber/bluetooth.lua.d/80-aascreen.lua
 WIREPLUMBER_CONF=/etc/wireplumber/wireplumber.conf.d/80-aascreen.conf
 BLUEZ_CONF=/etc/bluetooth/main.conf
+LOG_DIR=/var/log/aascreen
+LOG_PATH="$LOG_DIR/aascreen.log"
+LOGROTATE_CONF=/etc/logrotate.d/aascreen
 # Bluetooth class of device: phone, smartphone. Some cars only list phones for projection.
 PHONE_CLASS=0x5a020c
 
@@ -24,6 +27,7 @@ PHONE_NAME=""
 WIFI_INTERFACE=""
 SKIP_BUILD=false
 UNINSTALL=false
+LOGGING=""
 
 usage() {
     cat <<'EOF'
@@ -36,6 +40,8 @@ pairable as a phone, and the wireless Android Auto projection that connects to y
   --car-address MAC      Optional car Bluetooth address; used instead of the name when set.
   --phone-name NAME      The name the car sees for this Raspberry Pi (default AAscreen).
   --wifi-interface IF    Interface that joins the car's Wi-Fi hotspot (default wlan0).
+  --log                  Write a timestamped debug log to /var/log/aascreen/aascreen.log (rotated).
+  --no-log               Stop writing the log file (the systemd journal keeps the output).
   --skip-build           Install the existing app/build/install/app without building.
   --uninstall            Stop and remove the services and /opt/aascreen (keeps config and keys).
   -h, --help             Show this help.
@@ -59,6 +65,8 @@ while [[ $# -gt 0 ]]; do
         --car-address) CAR_ADDRESS="${2:?--car-address needs a value}"; shift 2 ;;
         --phone-name) PHONE_NAME="${2:?--phone-name needs a value}"; shift 2 ;;
         --wifi-interface) WIFI_INTERFACE="${2:?--wifi-interface needs a value}"; shift 2 ;;
+        --log) LOGGING=on; shift ;;
+        --no-log) LOGGING=off; shift ;;
         --skip-build) SKIP_BUILD=true; shift ;;
         --uninstall) UNINSTALL=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -73,7 +81,7 @@ command -v sudo >/dev/null 2>&1 || die "sudo is required."
 uninstall() {
     sudo systemctl disable --now aascreen.service aascreen-bt-agent.service >/dev/null 2>&1 || true
     sudo rm -f "$UNIT_DIR/aascreen.service" "$UNIT_DIR/aascreen-bt-agent.service" "$POLKIT_RULE" \
-        "$WIREPLUMBER_LUA" "$WIREPLUMBER_CONF"
+        "$WIREPLUMBER_LUA" "$WIREPLUMBER_CONF" "$LOGROTATE_CONF"
     sudo systemctl daemon-reload
     if id -u "$SERVICE_USER" >/dev/null 2>&1; then
         sudo loginctl disable-linger "$SERVICE_USER" || true
@@ -87,7 +95,7 @@ uninstall() {
     fi
     sudo rm -rf "$PREFIX"
     echo "Removed the AAscreen services and $PREFIX."
-    echo "Kept $CONFIG_DIR, $STATE_DIR (phone keys, trusted car certificate) and the $SERVICE_USER user."
+    echo "Kept $CONFIG_DIR, $STATE_DIR (phone keys, trusted car certificate), $LOG_DIR and the $SERVICE_USER user."
 }
 
 if [[ "$UNINSTALL" == true ]]; then
@@ -112,7 +120,7 @@ echo "== Installing JDK and build tools"
 bash "$ROOT_DIR/install-dependencies.sh"
 
 echo "== Installing Bluetooth, audio gateway and Wi-Fi tools"
-sudo apt-get install -y bluez python3 python3-dbus python3-gi pipewire wireplumber libspa-0.2-bluetooth iw rfkill iproute2
+sudo apt-get install -y bluez python3 python3-dbus python3-gi pipewire wireplumber libspa-0.2-bluetooth iw rfkill iproute2 logrotate
 
 systemctl is-active --quiet NetworkManager.service ||
     die "NetworkManager must be running (default since Raspberry Pi OS Bookworm; enable it in raspi-config > Advanced Options > Network Config)."
@@ -147,6 +155,7 @@ sudo install -m 0644 "$ROOT_DIR/tests/test-pattern.h264" "$PREFIX/share/test-pat
 sudo install -m 0644 "$ROOT_DIR/deploy/aascreen.service" "$ROOT_DIR/deploy/aascreen-bt-agent.service" "$UNIT_DIR/"
 sudo install -d -m 0755 "$(dirname "$POLKIT_RULE")"
 sudo install -m 0644 "$ROOT_DIR/deploy/50-aascreen-networkmanager.rules" "$POLKIT_RULE"
+sudo install -D -m 0644 "$ROOT_DIR/deploy/aascreen.logrotate" "$LOGROTATE_CONF"
 
 echo "== Writing $CONFIG"
 sudo install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
@@ -184,6 +193,10 @@ config_value() {
 [[ -z "$CAR_ADDRESS" ]] || set_config CAR_BT_ADDRESS "$CAR_ADDRESS"
 [[ -z "$PHONE_NAME" ]] || set_config PHONE_NAME "$PHONE_NAME"
 [[ -z "$WIFI_INTERFACE" ]] || set_config WIFI_INTERFACE "$WIFI_INTERFACE"
+case "$LOGGING" in
+    on) set_config LOG_FILE "$LOG_PATH" ;;
+    off) set_config LOG_FILE "" ;;
+esac
 sudo -u "$SERVICE_USER" "$PREFIX/bin/aascreen-bt" check --config "$CONFIG" ||
     die "fix $CONFIG (for example: sudo nano $CONFIG), then run this script again."
 
@@ -252,6 +265,11 @@ else
 fi
 systemctl --no-pager --lines=0 status aascreen-bt-agent.service aascreen.service || true
 
+log_file="$(config_value LOG_FILE)"
+if [[ -n "$log_file" && "$log_file" != "$LOG_DIR"/* ]]; then
+    warn "LOG_FILE=$log_file is outside $LOG_DIR, where the services cannot write."
+fi
+
 cat <<EOF
 
 Installed. Both services start at boot.
@@ -260,6 +278,7 @@ Installed. Both services start at boot.
      Confirm the passkey on the car (it is logged by: journalctl -u aascreen-bt-agent).
   2. Enable wireless Android Auto for this phone in the car if it asks.
 Logs:      journalctl -u aascreen -u aascreen-bt-agent -f
+Log file:  ${log_file:-off (enable with: bash ./install-service.sh --log --skip-build)}
 Settings:  sudo nano $CONFIG && sudo systemctl restart aascreen-bt-agent aascreen
 Remove:    bash ./install-service.sh --uninstall
 EOF

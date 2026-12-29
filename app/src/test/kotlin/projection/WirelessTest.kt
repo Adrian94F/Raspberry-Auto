@@ -49,7 +49,7 @@ class WirelessTest {
     @Test fun rejectsInvalidConfig() {
         for (text in listOf("", "CAR_BT_NAME=\"\"", "CAR_BT_NAME=x\nCAR_NAME=y", "CAR_BT_NAME=x\nCAR_BT_NAME=y",
                 "CAR_BT_ADDRESS=AA:BB", "CAR_BT_NAME=x\nVIDEO_RESOLUTION=640x480", "CAR_BT_NAME=x\nWIFI_INTERFACE=wlan0;reboot",
-                "CAR_BT_NAME")) {
+                "CAR_BT_NAME", "CAR_BT_NAME=x\nLOG_FILE=aascreen.log")) {
             assertThrows(text, IllegalArgumentException::class.java) { WirelessConfig.parse(text) }
         }
     }
@@ -118,5 +118,27 @@ class WirelessTest {
         val dir = tempDir()
         val first = Credentials.phoneIdentity(dir)
         assertEquals(first.certificate, Credentials.phoneIdentity(dir).certificate)
+    }
+
+    @Test fun logsWholeTimestampedLines() {
+        val file = java.io.ByteArrayOutputStream()
+        val log = LogFile(file) { java.time.ZonedDateTime.parse("2026-12-30T00:31:02.123456+01:00") }
+        val console = java.io.ByteArrayOutputStream()
+        val out = java.io.PrintStream(TeeStream(console, log, ""), true, Charsets.UTF_8)
+        out.print("Session ")
+        out.print("RUNNING\r\nłódź\npartial")
+        out.flush()
+        TeeStream(console, log, "stderr: ").write("Error: x\n".toByteArray())
+        assertEquals(
+            "2026-12-30T00:31:02.123+01:00 Session RUNNING\n2026-12-30T00:31:02.123+01:00 łódź\n" +
+                "2026-12-30T00:31:02.123+01:00 stderr: Error: x\n",
+            file.toString(Charsets.UTF_8),
+        )
+        assertEquals("Session RUNNING\r\nłódź\npartialError: x\n", console.toString(Charsets.UTF_8))
+    }
+
+    @Test fun readsLogFileSetting() {
+        assertNull(WirelessConfig.parse("CAR_BT_NAME=x\nLOG_FILE=\"\"").logFile)
+        assertEquals(Path.of("/var/log/aascreen/aascreen.log"), WirelessConfig.parse("CAR_BT_NAME=x\nLOG_FILE=/var/log/aascreen/aascreen.log").logFile)
     }
 }

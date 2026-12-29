@@ -1,0 +1,11 @@
+# AAscreen debug log (LOG_FILE). The services keep the file open in append mode, so it is truncated in place.
+/var/log/aascreen/*.log {
+    su aascreen aascreen
+    size 10M
+    rotate 5
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

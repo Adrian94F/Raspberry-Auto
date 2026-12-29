@@ -2,9 +2,11 @@
 
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import contextlib
 import os
 from pathlib import Path
 import socket
+import tempfile
 import threading
 import unittest
 
@@ -31,10 +33,29 @@ class ConfigTest(unittest.TestCase):
         config = bt.parse_config(template.replace('CAR_BT_NAME=""', 'CAR_BT_NAME="Kia Rio"'))
         self.assertEqual("Kia Rio", config["CAR_BT_NAME"])
 
+
+class LogTest(unittest.TestCase):
+    def test_appends_timestamped_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "logs", "aascreen.log")
+            with open(os.devnull, "w") as quiet, contextlib.redirect_stderr(quiet):
+                bt.open_log(path)
+                try:
+                    bt.log("Pairing with Kia Rio")
+                    bt.log("Trusted the paired car")
+                finally:
+                    os.close(bt._log_fd)
+                    bt._log_fd = None
+            with open(path, encoding="utf-8") as file:
+                lines = file.read().splitlines()
+        self.assertEqual(2, len(lines))
+        self.assertRegex(lines[0], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d agent: Pairing with Kia Rio$")
+        self.assertTrue(lines[1].endswith(" agent: Trusted the paired car"))
+
     def test_rejects_invalid_config(self):
         for text in ("", 'CAR_BT_NAME=""', "CAR_BT_NAME=x\nCAR_NAME=y", "CAR_BT_NAME=x\nCAR_BT_NAME=y",
                      "CAR_BT_ADDRESS=AA:BB", "CAR_BT_NAME=x\nBT_DISCOVERABLE=sometimes", "CAR_BT_NAME",
-                     "CAR_BT_NAME=x\nBT_SCAN_SECONDS=1"):
+                     "CAR_BT_NAME=x\nBT_SCAN_SECONDS=1", "CAR_BT_NAME=x\nLOG_FILE=aascreen.log"):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 bt.parse_config(text)
 

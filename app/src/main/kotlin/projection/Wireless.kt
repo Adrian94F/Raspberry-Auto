@@ -43,12 +43,14 @@ data class WirelessConfig(
     val stateDir: Path,
     val btHelper: Path,
     val retrySeconds: Long,
+    /** Also append the output, timestamped, to this file; null keeps it on stdout only. */
+    val logFile: Path? = null,
 ) {
     companion object {
         /** Every key of the file; the BT_* ones other than BT_HELPER are only read by the Bluetooth helper. */
         val KEYS = setOf(
             "CAR_BT_NAME", "CAR_BT_ADDRESS", "PHONE_NAME", "BT_DISCOVERABLE", "BT_PIN", "BT_SCAN_SECONDS",
-            "WIFI_INTERFACE", "VIDEO", "VIDEO_RESOLUTION", "STATE_DIR", "BT_HELPER", "RETRY_SECONDS",
+            "WIFI_INTERFACE", "VIDEO", "VIDEO_RESOLUTION", "STATE_DIR", "BT_HELPER", "RETRY_SECONDS", "LOG_FILE",
         )
         val RESOLUTIONS = mapOf(
             "800x480" to VideoCodecResolutionType.VIDEO_800x480,
@@ -94,10 +96,13 @@ data class WirelessConfig(
             }
             val retry = (v["RETRY_SECONDS"] ?: "10").toLongOrNull()?.takeIf { it in 1..3600 }
                 ?: throw IllegalArgumentException("RETRY_SECONDS must be 1..3600")
+            val logFile = v["LOG_FILE"]?.let(Path::of)
+            require(logFile == null || logFile.isAbsolute) { "LOG_FILE must be an absolute path" }
             return WirelessConfig(
                 carName, carAddress?.uppercase(), v["PHONE_NAME"] ?: "AAscreen", wifi,
                 Path.of(v["VIDEO"] ?: "/opt/aascreen/share/test-pattern.h264"), resolution,
                 Path.of(v["STATE_DIR"] ?: "/var/lib/aascreen"), Path.of(v["BT_HELPER"] ?: "/opt/aascreen/bin/aascreen-bt"), retry,
+                logFile,
             )
         }
     }
@@ -271,6 +276,11 @@ object Wireless {
 
     fun run(configFile: Path) {
         val config = WirelessConfig.load(configFile)
+        config.logFile?.let { file ->
+            runCatching { LogFile.install(file) }
+                .onSuccess { println("Logging to $file") }
+                .onFailure { println("Warning: cannot write the log file $file: ${it.message}") }
+        }
         val units = loadVideo(config.video)
         Files.createDirectories(config.stateDir)
         val identity = Credentials.phoneIdentity(config.stateDir)

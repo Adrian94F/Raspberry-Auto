@@ -13,6 +13,7 @@ Requires python3-dbus and python3-gi. Shares its KEY=VALUE config file with the 
 """
 
 import argparse
+from datetime import datetime
 import os
 import re
 import sys
@@ -31,7 +32,7 @@ PROFILE_PATH = "/net/aascreen/aawireless"
 
 KEYS = {
     "CAR_BT_NAME", "CAR_BT_ADDRESS", "PHONE_NAME", "BT_DISCOVERABLE", "BT_PIN", "BT_SCAN_SECONDS",
-    "WIFI_INTERFACE", "VIDEO", "VIDEO_RESOLUTION", "STATE_DIR", "BT_HELPER", "RETRY_SECONDS",
+    "WIFI_INTERFACE", "VIDEO", "VIDEO_RESOLUTION", "STATE_DIR", "BT_HELPER", "RETRY_SECONDS", "LOG_FILE",
 }
 DEFAULTS = {"PHONE_NAME": "AAscreen", "BT_DISCOVERABLE": "auto", "BT_PIN": "0000", "BT_SCAN_SECONDS": "30"}
 MAC = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
@@ -41,8 +42,25 @@ EXIT_PAIRING = 3
 EXIT_CONNECT = 4
 
 
+_log_fd = None
+
+
 def log(message):
     print(message, file=sys.stderr, flush=True)
+    if _log_fd is not None:
+        line = f"{datetime.now().astimezone().isoformat(timespec='milliseconds')} agent: {message}\n"
+        try:
+            # One write per line, so the app appending to the same file doesn't split it.
+            os.write(_log_fd, line.encode())
+        except OSError:
+            pass
+
+
+def open_log(path):
+    """Also appends this process's messages, timestamped, to [path]."""
+    global _log_fd
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _log_fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
 
 
 def parse_config(text):
@@ -73,6 +91,8 @@ def parse_config(text):
         raise ValueError("BT_DISCOVERABLE must be auto, always or never")
     if not re.fullmatch(r"\S{1,16}", config["BT_PIN"]):
         raise ValueError("BT_PIN must be 1 to 16 characters without spaces")
+    if config.get("LOG_FILE") and not os.path.isabs(config["LOG_FILE"]):
+        raise ValueError("LOG_FILE must be an absolute path")
     if not config["BT_SCAN_SECONDS"].isdigit() or not 5 <= int(config["BT_SCAN_SECONDS"]) <= 300:
         raise ValueError("BT_SCAN_SECONDS must be 5..300")
     return config
@@ -406,6 +426,11 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         log(f"Config error: {error}")
         return 1
+    if args.command == "agent" and config.get("LOG_FILE"):
+        try:
+            open_log(config["LOG_FILE"])
+        except OSError as error:
+            log(f"Warning: cannot write the log file {config['LOG_FILE']}: {error}")
     if args.command == "check":
         log(f"Config OK: car {describe(config)}, visible as \"{config['PHONE_NAME']}\", discoverable {config['BT_DISCOVERABLE']}")
         return 0

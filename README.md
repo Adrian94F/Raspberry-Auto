@@ -165,6 +165,7 @@ Settings (`/etc/aascreen/aascreen.conf`, restart both services after a change):
 | `WIFI_INTERFACE` | Interface that joins the car's hotspot (`wlan0`). |
 | `VIDEO` / `VIDEO_RESOLUTION` | H.264 stream and its size: `800x480`, `1280x720` (default) or `1920x1080`. |
 | `RETRY_SECONDS` | Pause between connection attempts (10). |
+| `LOG_FILE` | Timestamped debug log file; empty (default) keeps the output in the systemd journal only. |
 
 Pair either from the car or from the Raspberry Pi:
 
@@ -176,6 +177,20 @@ After pairing, the Raspberry Pi hides itself (`BT_DISCOVERABLE=auto`) and reconn
 car is in range. Logs: `journalctl -u aascreen -u aascreen-bt-agent -f`. Remove with
 `bash ./install-service.sh --uninstall`. This keeps the configuration, the phone keys and the
 pinned car certificate.
+
+### Debug log file
+
+To debug problems, add `--log` when installing. You can also re-run with
+`bash ./install-service.sh --log --skip-build` on an installed Raspberry Pi. Both services then
+append to `/var/log/aascreen/aascreen.log`, and each line starts with a timestamp:
+
+- the app's output, including the Android Auto protocol and Wi-Fi steps;
+- the Bluetooth connection helper's messages, prefixed with `bt:`;
+- the pairing agent's messages, prefixed with `agent:`.
+
+Read it with `sudo tail -f /var/log/aascreen/aascreen.log`. logrotate keeps five compressed
+10 MB files. Turn the log off with `--no-log`. The log contains the car's Bluetooth addresses
+and Wi-Fi name, but never the Wi-Fi password.
 
 ## Verify
 
