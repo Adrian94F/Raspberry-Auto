@@ -94,6 +94,9 @@ fun main(args: Array<String>) {
 
 object Credentials {
     fun create(dir: Path) {
+        require(!Files.exists(dir)) {
+            "credentials directory already exists: $dir (use a new directory; existing keys are never overwritten)"
+        }
         val posix = Files.getFileStore(dir.toAbsolutePath().parent).supportsFileAttributeView("posix")
         if (posix) Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
         else Files.createDirectory(dir)

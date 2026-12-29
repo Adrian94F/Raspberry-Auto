@@ -2,6 +2,7 @@ package projection
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.nio.file.Files
 
 class PrototypeTest {
     private fun nal(vararg b: Int) = byteArrayOf(0, 0, 0, 1) + b.map { it.toByte() }.toByteArray()
@@ -33,6 +34,17 @@ class PrototypeTest {
                 arrayOf("--simulator", "--video", "x"), arrayOf("--simulator", "--touch", "1280,0"),
                 arrayOf("--video", "x", "--output", "y"), arrayOf("--video", "x", "--port"))) {
             assertThrows(IllegalArgumentException::class.java) { parseOptions(args) }
+        }
+    }
+
+    @Test fun refusesToOverwriteCredentialsDirectory() {
+        val dir = Files.createTempDirectory("aascreen-credentials")
+        try {
+            val error = assertThrows(IllegalArgumentException::class.java) { Credentials.create(dir) }
+            assertTrue(error.message!!.contains("already exists"))
+            assertTrue(Files.isDirectory(dir))
+        } finally {
+            Files.delete(dir)
         }
     }
 }
