@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import threading
+import time
 
 AA_WIRELESS_UUID = "4de17a00-52cb-11e6-bdf4-0800200c9a66"
 BLUEZ = "org.bluez"
@@ -36,6 +37,25 @@ KEYS = {
 }
 DEFAULTS = {"PHONE_NAME": "AAscreen", "BT_DISCOVERABLE": "auto", "BT_PIN": "0000", "BT_SCAN_SECONDS": "30"}
 MAC = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+
+# Short names of the Bluetooth services that matter for projection, for the log.
+UUID_NAMES = {
+    AA_WIRELESS_UUID: "Android Auto wireless",
+    "0000111e-0000-1000-8000-00805f9b34fb": "Hands-Free",
+    "0000111f-0000-1000-8000-00805f9b34fb": "Hands-Free gateway",
+    "00001108-0000-1000-8000-00805f9b34fb": "Headset",
+    "00001112-0000-1000-8000-00805f9b34fb": "Headset gateway",
+    "0000110a-0000-1000-8000-00805f9b34fb": "Audio source",
+    "0000110b-0000-1000-8000-00805f9b34fb": "Audio sink",
+    "0000110c-0000-1000-8000-00805f9b34fb": "Remote control target",
+    "0000110e-0000-1000-8000-00805f9b34fb": "Remote control",
+    "0000112f-0000-1000-8000-00805f9b34fb": "Phonebook",
+    "00001132-0000-1000-8000-00805f9b34fb": "Messages",
+    "00001101-0000-1000-8000-00805f9b34fb": "Serial port",
+    "00001200-0000-1000-8000-00805f9b34fb": "PnP information",
+}
+# Device properties logged when they change (RSSI and the like are left out).
+LOGGED_PROPERTIES = ("Name", "Paired", "Bonded", "Trusted", "Blocked", "Connected", "ServicesResolved", "LegacyPairing", "UUIDs")
 
 EXIT_NOT_FOUND = 2
 EXIT_PAIRING = 3
@@ -96,6 +116,33 @@ def parse_config(text):
     if not config["BT_SCAN_SECONDS"].isdigit() or not 5 <= int(config["BT_SCAN_SECONDS"]) <= 300:
         raise ValueError("BT_SCAN_SECONDS must be 5..300")
     return config
+
+
+def uuid_name(uuid):
+    uuid = str(uuid).lower()
+    return UUID_NAMES.get(uuid, uuid)
+
+
+def describe_device(properties):
+    name = properties.get("Alias") or properties.get("Name") or "?"
+    return f"{name} ({properties.get('Address', '?')})"
+
+
+def format_property(key, value):
+    """One device property for the log: yes/no for booleans, service names for UUIDs."""
+    if key == "UUIDs":
+        return "services: " + (", ".join(sorted(uuid_name(uuid) for uuid in value)) or "none")
+    if type(value).__name__ in ("bool", "Boolean"):
+        return f"{key}={'yes' if value else 'no'}"
+    return f"{key}={value}"
+
+
+def device_state(properties):
+    return ", ".join(format_property(key, properties[key]) for key in LOGGED_PROPERTIES if key in properties)
+
+
+def dbus_error(error):
+    return f"{error.get_dbus_name()}: {error.get_dbus_message()}"
 
 
 def describe(config):
@@ -230,11 +277,13 @@ def run_agent(config):
     class Rejected(dbus.DBusException):
         _dbus_error_name = "org.bluez.Error.Rejected"
 
-    def check(device):
+    def check(device, what):
         properties = bluez.device_properties(device)
         if device_matches(properties, config):
+            log(f"Accepted {what} from {describe_device(properties)}")
             return properties
-        log(f"Rejected {properties.get('Alias', device)} ({properties.get('Address', '?')}): not the configured car {describe(config)}")
+        hint = "" if properties.get("Name") else " (its name is not known yet: set CAR_BT_ADDRESS, or let the Raspberry Pi pair)"
+        log(f"Rejected {what} from {describe_device(properties)}: not the configured car {describe(config)}{hint}")
         raise Rejected("not the configured car")
 
     class Agent(dbus.service.Object):
@@ -244,17 +293,16 @@ def run_agent(config):
 
         @dbus.service.method(AGENT, in_signature="os", out_signature="")
         def AuthorizeService(self, device, uuid):
-            check(device)
+            check(device, f"a {uuid_name(uuid)} connection")
 
         @dbus.service.method(AGENT, in_signature="o", out_signature="s")
         def RequestPinCode(self, device):
-            check(device)
-            log("Car asked for a PIN; answering BT_PIN")
+            check(device, "a PIN request (answering BT_PIN)")
             return config["BT_PIN"]
 
         @dbus.service.method(AGENT, in_signature="o", out_signature="u")
         def RequestPasskey(self, device):
-            check(device)
+            check(device, "a passkey request (answering BT_PIN)")
             if not config["BT_PIN"].isdigit():
                 raise Rejected("BT_PIN is not numeric")
             return dbus.UInt32(int(config["BT_PIN"]))
@@ -269,16 +317,15 @@ def run_agent(config):
 
         @dbus.service.method(AGENT, in_signature="ou", out_signature="")
         def RequestConfirmation(self, device, passkey):
-            properties = check(device)
-            log(f"Pairing with {properties.get('Alias')}: passkey {passkey:06d}, confirm the same number on the car")
+            check(device, f"pairing with passkey {passkey:06d} (the car must show the same number)")
 
         @dbus.service.method(AGENT, in_signature="o", out_signature="")
         def RequestAuthorization(self, device):
-            check(device)
+            check(device, "pairing without a passkey")
 
         @dbus.service.method(AGENT, in_signature="", out_signature="")
         def Cancel(self):
-            log("Pairing cancelled")
+            log("Pairing cancelled (by the car, or it timed out)")
 
     adapter_path, _ = bluez.adapter()
     Agent(bluez.bus, AGENT_PATH)
@@ -313,12 +360,39 @@ def run_agent(config):
             log("bluetoothd went away; exiting so the service restarts")
             bluez.loop.quit()
 
-    def device_changed(interface, changed, invalidated):
-        if interface == DEVICE and ("Paired" in changed or "Trusted" in changed):
+    def properties_changed(interface, changed, invalidated, path=None):
+        if interface == ADAPTER and path == adapter_path:
+            keys = [key for key in ("Powered", "Discoverable", "Pairable", "Discovering") if key in changed]
+            if keys:
+                log("Adapter: " + ", ".join(format_property(key, changed[key]) for key in keys))
+            return
+        if interface != DEVICE:
+            return
+        keys = [key for key in LOGGED_PROPERTIES if key in changed]
+        if keys:
+            try:
+                properties = bluez.device_properties(path)
+            except dbus.DBusException:
+                properties = {}
+            car = device_matches(properties, config)
+            if car or "Paired" in keys or "Connected" in keys:
+                changes = ", ".join(format_property(key, changed[key]) for key in keys)
+                log(f"{'Car' if car else 'Device'} {describe_device(properties)}: {changes}")
+        if "Paired" in changed or "Trusted" in changed:
             update()
 
-    bluez.bus.add_signal_receiver(device_changed, signal_name="PropertiesChanged", dbus_interface=PROPERTIES, bus_name=BLUEZ)
+    def interfaces_added(path, interfaces):
+        properties = interfaces.get(DEVICE)
+        if properties is not None and device_matches(properties, config):
+            log(f"Car {describe_device(properties)} found: {device_state(properties)}")
+
+    bluez.bus.add_signal_receiver(properties_changed, signal_name="PropertiesChanged", dbus_interface=PROPERTIES,
+                                  bus_name=BLUEZ, path_keyword="path")
+    bluez.bus.add_signal_receiver(interfaces_added, signal_name="InterfacesAdded", dbus_interface=OBJECT_MANAGER, bus_name=BLUEZ)
     bluez.bus.add_signal_receiver(lambda *_: update(), signal_name="InterfacesRemoved", dbus_interface=OBJECT_MANAGER, bus_name=BLUEZ)
+    for _, properties in bluez.devices(adapter_path):
+        if device_matches(properties, config):
+            log(f"Known car {describe_device(properties)}: {device_state(properties)}")
     update()
     bluez.bus.watch_name_owner(BLUEZ, bluez_owner)
     bluez.loop.run()
@@ -378,6 +452,7 @@ def run_connect(config):
         return EXIT_NOT_FOUND
     path, properties = car
     address = str(properties["Address"])
+    log(f"Car {describe_device(properties)}: {device_state(properties)}")
     device = bluez.bus.get_object(BLUEZ, path)
     methods = dbus.Interface(device, DEVICE)
 
@@ -386,7 +461,7 @@ def run_connect(config):
         try:
             bluez.call(methods.Pair, timeout=90)
         except dbus.DBusException as error:
-            log(f"Pairing failed: {error.get_dbus_message()}")
+            log(f"Pairing failed: {dbus_error(error)}")
             return EXIT_PAIRING
     bluez.set(path, DEVICE, "Trusted", dbus.Boolean(True))
 
@@ -395,17 +470,20 @@ def run_connect(config):
         try:
             bluez.call(methods.Connect, timeout=30)
         except dbus.DBusException as error:
-            log(f"Hands-free connection failed ({error.get_dbus_message()}); trying Android Auto anyway")
+            log(f"Hands-free connection failed ({dbus_error(error)}); trying Android Auto anyway")
 
-    uuids = [str(uuid).lower() for uuid in bluez.device_properties(path).get("UUIDs", [])]
-    if AA_WIRELESS_UUID not in uuids:
+    properties = bluez.device_properties(path)
+    log(f"Car {describe_device(properties)}: {device_state(properties)}")
+    if AA_WIRELESS_UUID not in [str(uuid).lower() for uuid in properties.get("UUIDs", [])]:
         log("The car does not list the Android Auto wireless service yet (is wireless Android Auto enabled in the car?)")
     log("Connecting to the car's Android Auto wireless service")
+    started = time.monotonic()
     try:
         bluez.call(methods.ConnectProfile, AA_WIRELESS_UUID, timeout=45)
     except dbus.DBusException as error:
-        log(f"Android Auto connection failed: {error.get_dbus_message()}")
+        log(f"Android Auto connection failed after {time.monotonic() - started:.1f} s: {dbus_error(error)}")
         return EXIT_CONNECT
+    log(f"Android Auto service connected in {time.monotonic() - started:.1f} s")
     if "fd" not in link and not bluez.wait_for(lambda: "fd" in link, 5):
         log("BlueZ connected but handed over no socket")
         return EXIT_CONNECT

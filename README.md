@@ -192,6 +192,27 @@ Read it with `sudo tail -f /var/log/aascreen/aascreen.log`. logrotate keeps five
 10 MB files. Turn the log off with `--no-log`. The log contains the car's Bluetooth addresses
 and Wi-Fi name, but never the Wi-Fi password.
 
+What the log covers:
+
+- **Bluetooth:** pairing requests and passkeys, what was accepted or rejected and why, the car
+  connecting and disconnecting, and the services the car offers. Look there for `Hands-Free` and
+  `Android Auto wireless`.
+- **Bluetooth errors:** BlueZ error names, for example `org.bluez.Error.Failed: br-connection-profile-unavailable`.
+- **Wi-Fi:** if joining the car's Wi-Fi fails, a scan shows whether the interface sees the car's
+  network and on which frequency.
+
+For problems that happen before the Android Auto exchange starts, for example the car reporting
+that the phone is not responding, also record the raw Bluetooth traffic:
+
+```bash
+bash ./install-service.sh --bt-trace --skip-build
+```
+
+`btmon` then writes `/var/log/aascreen/hci-<start time>.btsnoop`. Open it in Wireshark: it shows,
+for example, whether the car looks up an Android Auto service on the Raspberry Pi. Each
+Bluetooth restart starts a new file, and files older than 7 days are removed. These files contain
+the Bluetooth pairing keys, so share them with care. Turn the trace off with `--no-bt-trace`.
+
 ## Verify
 
 ```sh

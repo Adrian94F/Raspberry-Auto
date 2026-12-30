@@ -1,0 +1,16 @@
+[Unit]
+Description=AAscreen Bluetooth HCI trace (btsnoop files for Wireshark)
+Before=bluetooth.service aascreen-bt-agent.service
+
+[Service]
+Type=simple
+# Runs as root: capturing HCI traffic needs it. Each start writes a new file; files older than 7 days are removed.
+ExecStartPre=/usr/bin/install -d -m 0750 -o aascreen -g aascreen /var/log/aascreen
+ExecStartPre=/usr/bin/find /var/log/aascreen -maxdepth 1 -name hci-*.btsnoop -mtime +7 -delete
+ExecStart=/bin/sh -c 'exec /usr/bin/btmon --write "/var/log/aascreen/hci-$(date +%%Y%%m%%d-%%H%%M%%S).btsnoop"'
+StandardOutput=null
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=bluetooth.target

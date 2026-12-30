@@ -103,6 +103,19 @@ class WirelessTest {
         assertTrue(wifi.join(credentials(WifiSecurity.WPA2_PERSONAL)) is JoinResult.Failed)
     }
 
+    @Test fun findsTheCarInScanResults() {
+        val output = """
+            HomeWifi:11\:22\:33\:44\:55\:66:2437 MHz:80
+            :AA\:BB\:CC\:DD\:EE\:FF:5180 MHz:65
+            Kia AA:01\:02\:03\:04\:05\:06:5745 MHz:40
+        """.trimIndent()
+        assertEquals(
+            listOf("ssid=\"\" bssid=AA:BB:CC:DD:EE:FF 5180 MHz signal 65", "ssid=\"Kia AA\" bssid=01:02:03:04:05:06 5745 MHz signal 40"),
+            CarWifi.scanMatches(output, credentials(WifiSecurity.WPA2_PERSONAL, bssid = "aa:bb:cc:dd:ee:ff")),
+        )
+        assertEquals(emptyList<String>(), CarWifi.scanMatches(output, WifiCredentials("Other", "", null, WifiSecurity.OPEN, 1, null)))
+    }
+
     @Test fun parsesHelperStatusLine() {
         assertEquals("AA:BB:CC:DD:EE:FF" to "B8:27:EB:00:11:22", BluetoothLink.connectedLine("CONNECTED aa:bb:cc:dd:ee:ff B8:27:EB:00:11:22"))
         assertNull(BluetoothLink.connectedLine("Scanning for Kia"))

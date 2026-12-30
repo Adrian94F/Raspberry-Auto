@@ -35,6 +35,15 @@ class ConfigTest(unittest.TestCase):
 
 
 class LogTest(unittest.TestCase):
+    def test_formats_device_state(self):
+        state = bt.device_state({
+            "Address": "AA:BB:CC:DD:EE:FF", "Alias": "Kia Rio", "RSSI": -60, "Paired": True, "Connected": False,
+            "UUIDs": [bt.AA_WIRELESS_UUID.upper(), "0000111e-0000-1000-8000-00805f9b34fb", "0000abcd-0000-1000-8000-00805f9b34fb"],
+        })
+        self.assertEqual("Paired=yes, Connected=no, services: 0000abcd-0000-1000-8000-00805f9b34fb, "
+                         "Android Auto wireless, Hands-Free", state)
+        self.assertEqual("services: none", bt.format_property("UUIDs", []))
+        self.assertEqual("Kia Rio (AA:BB:CC:DD:EE:FF)", bt.describe_device({"Name": "Kia Rio", "Address": "AA:BB:CC:DD:EE:FF"}))
     def test_appends_timestamped_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "logs", "aascreen.log")

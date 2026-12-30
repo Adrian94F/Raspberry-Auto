@@ -28,6 +28,7 @@ WIFI_INTERFACE=""
 SKIP_BUILD=false
 UNINSTALL=false
 LOGGING=""
+BT_TRACE=""
 
 usage() {
     cat <<'EOF'
@@ -42,6 +43,8 @@ pairable as a phone, and the wireless Android Auto projection that connects to y
   --wifi-interface IF    Interface that joins the car's Wi-Fi hotspot (default wlan0).
   --log                  Write a timestamped debug log to /var/log/aascreen/aascreen.log (rotated).
   --no-log               Stop writing the log file (the systemd journal keeps the output).
+  --bt-trace             Record all Bluetooth traffic (btmon) to /var/log/aascreen/hci-*.btsnoop for Wireshark.
+  --no-bt-trace          Stop recording Bluetooth traffic.
   --skip-build           Install the existing app/build/install/app without building.
   --uninstall            Stop and remove the services and /opt/aascreen (keeps config and keys).
   -h, --help             Show this help.
@@ -67,6 +70,8 @@ while [[ $# -gt 0 ]]; do
         --wifi-interface) WIFI_INTERFACE="${2:?--wifi-interface needs a value}"; shift 2 ;;
         --log) LOGGING=on; shift ;;
         --no-log) LOGGING=off; shift ;;
+        --bt-trace) BT_TRACE=on; shift ;;
+        --no-bt-trace) BT_TRACE=off; shift ;;
         --skip-build) SKIP_BUILD=true; shift ;;
         --uninstall) UNINSTALL=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -79,8 +84,8 @@ command -v sudo >/dev/null 2>&1 || die "sudo is required."
 [[ "$(uname -s)" == "Linux" ]] || die "this installer is for Raspberry Pi OS (Linux)."
 
 uninstall() {
-    sudo systemctl disable --now aascreen.service aascreen-bt-agent.service >/dev/null 2>&1 || true
-    sudo rm -f "$UNIT_DIR/aascreen.service" "$UNIT_DIR/aascreen-bt-agent.service" "$POLKIT_RULE" \
+    sudo systemctl disable --now aascreen.service aascreen-bt-agent.service aascreen-btmon.service >/dev/null 2>&1 || true
+    sudo rm -f "$UNIT_DIR/aascreen.service" "$UNIT_DIR/aascreen-bt-agent.service" "$UNIT_DIR/aascreen-btmon.service" "$POLKIT_RULE" \
         "$WIREPLUMBER_LUA" "$WIREPLUMBER_CONF" "$LOGROTATE_CONF"
     sudo systemctl daemon-reload
     if id -u "$SERVICE_USER" >/dev/null 2>&1; then
@@ -152,7 +157,8 @@ sudo rm -rf "$PREFIX/app"
 sudo mv "$PREFIX/app.new" "$PREFIX/app"
 sudo install -m 0755 "$ROOT_DIR/deploy/aascreen-bt" "$PREFIX/bin/aascreen-bt"
 sudo install -m 0644 "$ROOT_DIR/tests/test-pattern.h264" "$PREFIX/share/test-pattern.h264"
-sudo install -m 0644 "$ROOT_DIR/deploy/aascreen.service" "$ROOT_DIR/deploy/aascreen-bt-agent.service" "$UNIT_DIR/"
+sudo install -m 0644 "$ROOT_DIR/deploy/aascreen.service" "$ROOT_DIR/deploy/aascreen-bt-agent.service" \
+    "$ROOT_DIR/deploy/aascreen-btmon.service" "$UNIT_DIR/"
 sudo install -d -m 0755 "$(dirname "$POLKIT_RULE")"
 sudo install -m 0644 "$ROOT_DIR/deploy/50-aascreen-networkmanager.rules" "$POLKIT_RULE"
 sudo install -D -m 0644 "$ROOT_DIR/deploy/aascreen.logrotate" "$LOGROTATE_CONF"
@@ -233,6 +239,14 @@ sudo systemctl restart bluetooth.service
 sudo systemctl start "user@$service_uid.service"
 sudo systemctl --user -M "$SERVICE_USER@" restart pipewire.service wireplumber.service ||
     warn "could not restart PipeWire for $SERVICE_USER; hands-free may need a reboot."
+case "$BT_TRACE" in
+    on)
+        command -v btmon >/dev/null 2>&1 || die "btmon was not found (it is part of the bluez package)."
+        sudo systemctl enable aascreen-btmon.service
+        sudo systemctl restart aascreen-btmon.service
+        ;;
+    off) sudo systemctl disable --now aascreen-btmon.service ;;
+esac
 sudo systemctl enable aascreen-bt-agent.service aascreen.service
 sudo systemctl restart aascreen-bt-agent.service aascreen.service
 
@@ -270,6 +284,12 @@ if [[ -n "$log_file" && "$log_file" != "$LOG_DIR"/* ]]; then
     warn "LOG_FILE=$log_file is outside $LOG_DIR, where the services cannot write."
 fi
 
+if systemctl is-enabled --quiet aascreen-btmon.service 2>/dev/null; then
+    bt_trace="on, $LOG_DIR/hci-*.btsnoop (open in Wireshark; contains Bluetooth pairing keys, share with care)"
+else
+    bt_trace="off (enable with: bash ./install-service.sh --bt-trace --skip-build)"
+fi
+
 cat <<EOF
 
 Installed. Both services start at boot.
@@ -279,6 +299,7 @@ Installed. Both services start at boot.
   2. Enable wireless Android Auto for this phone in the car if it asks.
 Logs:      journalctl -u aascreen -u aascreen-bt-agent -f
 Log file:  ${log_file:-off (enable with: bash ./install-service.sh --log --skip-build)}
+HCI trace: $bt_trace
 Settings:  sudo nano $CONFIG && sudo systemctl restart aascreen-bt-agent aascreen
 Remove:    bash ./install-service.sh --uninstall
 EOF

@@ -203,7 +203,12 @@ class CarWifi(
                 Files.writeString(secrets, "802-11-wireless-security.psk:${credentials.password}\n")
                 up += listOf("passwd-file", secrets.toString())
             }
-            run(up).let { if (it.status != 0) return failed("could not join the car's Wi-Fi", it) }
+            run(up).let {
+                if (it.status != 0) {
+                    logScan(credentials)
+                    return failed("could not join the car's Wi-Fi", it)
+                }
+            }
         } finally {
             secrets?.let { Files.deleteIfExists(it) }
         }
@@ -222,6 +227,17 @@ class CarWifi(
         val text = message + (result?.output?.takeIf { it.isNotEmpty() }?.let { ": $it" } ?: "")
         println("Wi-Fi: $text")
         return JoinResult.Failed(WppStatus.WIFI_NETWORK_UNAVAILABLE, text)
+    }
+
+    /** Logs whether, and on which frequency, [iface] sees the car's network. */
+    private fun logScan(credentials: WifiCredentials) {
+        val scan = run(listOf("nmcli", "-t", "-f", "SSID,BSSID,FREQ,SIGNAL", "device", "wifi", "list", "ifname", iface, "--rescan", "yes"))
+        val seen = scanMatches(scan.output, credentials)
+        if (seen.isEmpty()) {
+            println("Wi-Fi: $iface does not see the car's network ssid=\"${credentials.ssid}\" bssid=${credentials.bssid ?: "-"};" +
+                " car hotspots are usually 5 GHz, which needs a 5 GHz-capable interface")
+        }
+        seen.forEach { println("Wi-Fi: $iface sees $it") }
     }
 
     companion object {
@@ -253,6 +269,19 @@ class CarWifi(
             val gateway = lines.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() && it != "--" }
             return address to gateway
         }
+
+        /**
+         * The networks in `nmcli -t -f SSID,BSSID,FREQ,SIGNAL device wifi list` output that are the
+         * car's, by SSID or BSSID (hidden networks list an empty SSID), as "ssid=… bssid=… 5180 MHz signal 70".
+         */
+        fun scanMatches(output: String, credentials: WifiCredentials): List<String> =
+            output.lines().mapNotNull { line ->
+                val fields = line.split(Regex("(?<!\\\\):")).map { it.replace("\\:", ":").replace("\\\\", "\\") }
+                if (fields.size < 4) return@mapNotNull null
+                val (ssid, bssid, frequency, signal) = fields
+                val ours = (ssid.isNotEmpty() && ssid == credentials.ssid) || bssid.equals(credentials.bssid ?: "", ignoreCase = true)
+                if (ours) "ssid=\"$ssid\" bssid=$bssid $frequency signal $signal" else null
+            }
 
         fun runCommand(command: List<String>): CommandResult {
             val process = ProcessBuilder(command).redirectErrorStream(true).start()
