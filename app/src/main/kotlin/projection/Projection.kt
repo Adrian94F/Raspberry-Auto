@@ -45,6 +45,7 @@ class Projection(
     /** Also open the services a real head unit expects (sensors, Bluetooth, Wi-Fi projection). */
     private val car: CarServices? = null,
     private val onClosed: () -> Unit = {},
+    private val onRunning: () -> Unit = {},
 ) {
     class CarServices(val phoneBluetoothAddress: String?)
 
@@ -91,7 +92,10 @@ class Projection(
                     else -> null
                 }
             }
-        override fun onRunning(session: AapSession) { println("Session RUNNING") }
+        override fun onRunning(session: AapSession) {
+            println("Session RUNNING")
+            onRunning()
+        }
         override fun onClosed(session: AapSession, reason: String, error: Throwable?) {
             println("Session closed: $reason${error?.let { ": ${it.message}" } ?: ""}")
             closed.set(true)

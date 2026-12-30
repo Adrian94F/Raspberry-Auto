@@ -154,4 +154,68 @@ class WirelessTest {
         assertNull(WirelessConfig.parse("CAR_BT_NAME=x\nLOG_FILE=\"\"").logFile)
         assertEquals(Path.of("/var/log/aascreen/aascreen.log"), WirelessConfig.parse("CAR_BT_NAME=x\nLOG_FILE=/var/log/aascreen/aascreen.log").logFile)
     }
+
+    @Test fun readsOledSettings() {
+        WirelessConfig.parse("CAR_BT_NAME=x").let { assertEquals(1, it.oledBus); assertEquals(0x3C, it.oledAddress) }
+        assertNull(WirelessConfig.parse("CAR_BT_NAME=x\nOLED_I2C_BUS=off").oledBus)
+        assertEquals(0x3D, WirelessConfig.parse("CAR_BT_NAME=x\nOLED_I2C_ADDRESS=0x3d").oledAddress)
+        for (bad in listOf("OLED_I2C_BUS=one", "OLED_I2C_ADDRESS=0x80", "OLED_I2C_ADDRESS=3C")) {
+            assertThrows(bad, IllegalArgumentException::class.java) { WirelessConfig.parse("CAR_BT_NAME=x\n$bad") }
+        }
+    }
+
+    @Test fun mapsBluetoothHelperLinesToDisplayStatus() {
+        assertEquals("Car not found", BluetoothLink.displayStatus("Car \"Kia\" not found"))
+        assertEquals("Pairing: confirm the code on the car", BluetoothLink.displayStatus("Pairing with Kia (AA:BB:CC:DD:EE:FF); confirm the code on the car"))
+        assertNull(BluetoothLink.displayStatus("Adapter: Powered yes"))
+    }
+
+    @Test fun rendersOledText() {
+        assertEquals("Lodz Zolc?", Oled.ascii("Łódź Żółć→"))
+        assertEquals(listOf("Waiting", "for the", "car", "ABCDEFGHIJ", "KL"), Oled.wrap("Waiting  for the car ABCDEFGHIJKL", 10))
+        val frame = Oled.render("A", "!")
+        assertEquals(0xFF xor 0x7E, frame[1].toInt() and 0xFF)
+        assertEquals(0xFF, frame[127].toInt() and 0xFF)
+        assertEquals(0x5F, frame[2 * Oled.WIDTH + 3].toInt())
+        assertEquals(0, frame[Oled.WIDTH + 3].toInt())
+        val command = Oled.command(1, 0x3C, frame)
+        assertEquals(listOf("i2ctransfer", "-y", "1"), command.take(3))
+        assertEquals(listOf("w1025@0x3c", "0x40"), command.subList(command.indexOf("w1025@0x3c"), command.indexOf("w1025@0x3c") + 2))
+        assertEquals(listOf("w2@0x3c", "0x00", "0xaf"), command.takeLast(3))
+    }
+
+    @Test fun oledIsOptional() {
+        fun waitFor(condition: () -> Boolean) {
+            val end = System.currentTimeMillis() + 5_000
+            while (!condition() && System.currentTimeMillis() < end) Thread.sleep(10)
+            assertTrue(condition())
+        }
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val connected = java.util.concurrent.atomic.AtomicBoolean(false)
+        val oled = Oled(1, 0x3C, run = {
+            calls.incrementAndGet()
+            if (connected.get()) CarWifi.CommandResult(0, "") else CarWifi.CommandResult(1, "Error: Remote I/O error")
+        }, busExists = { true }, refreshMs = 20)
+        oled.start()
+        oled.show("Bluetooth", "Connecting")
+        waitFor { calls.get() >= 2 }
+        connected.set(true)
+        val before = calls.get()
+        waitFor { calls.get() > before + 1 }
+        oled.finish("AAscreen", "Stopped")
+
+        val missingTool = java.util.concurrent.atomic.AtomicInteger()
+        val noTool = Oled(1, 0x3C, run = { missingTool.incrementAndGet(); throw java.io.IOException("No such file") }, busExists = { true }, refreshMs = 20)
+        noTool.start()
+        noTool.show("Bluetooth", "Connecting")
+        waitFor { missingTool.get() == 1 }
+        Thread.sleep(100)
+        assertEquals(1, missingTool.get())
+
+        val noBus = Oled(1, 0x3C, run = { fail("no bus, no i2ctransfer"); CarWifi.CommandResult(0, "") }, busExists = { false }, refreshMs = 20)
+        noBus.start()
+        noBus.show("Bluetooth", "Connecting")
+        Thread.sleep(100)
+        noBus.finish("AAscreen", "Stopped")
+    }
 }

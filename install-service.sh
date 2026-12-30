@@ -125,7 +125,17 @@ echo "== Installing JDK and build tools"
 bash "$ROOT_DIR/install-dependencies.sh"
 
 echo "== Installing Bluetooth, audio gateway and Wi-Fi tools"
-sudo apt-get install -y bluez python3 python3-dbus python3-gi pipewire wireplumber libspa-0.2-bluetooth iw rfkill iproute2 logrotate
+sudo apt-get install -y bluez python3 python3-dbus python3-gi pipewire wireplumber libspa-0.2-bluetooth iw rfkill iproute2 logrotate i2c-tools
+
+echo "== Enabling I2C for the optional status display"
+if command -v raspi-config >/dev/null 2>&1; then
+    # get_i2c prints 0 when I2C is already enabled.
+    if [[ "$(sudo raspi-config nonint get_i2c 2>/dev/null || true)" != 0 ]]; then
+        sudo raspi-config nonint do_i2c 0 || warn "could not enable I2C; the status display stays off."
+    fi
+else
+    warn "raspi-config was not found; enable I2C yourself to use the status display."
+fi
 
 systemctl is-active --quiet NetworkManager.service ||
     die "NetworkManager must be running (default since Raspberry Pi OS Bookworm; enable it in raspi-config > Advanced Options > Network Config)."
@@ -141,7 +151,7 @@ echo "== Creating the $SERVICE_USER service user"
 if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
     sudo useradd --system --user-group --home-dir "$STATE_DIR" --create-home --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
-for group in bluetooth netdev audio; do
+for group in bluetooth netdev audio i2c; do
     if getent group "$group" >/dev/null; then
         sudo usermod -aG "$group" "$SERVICE_USER"
     fi

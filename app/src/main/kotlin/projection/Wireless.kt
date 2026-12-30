@@ -45,12 +45,16 @@ data class WirelessConfig(
     val retrySeconds: Long,
     /** Also append the output, timestamped, to this file; null keeps it on stdout only. */
     val logFile: Path? = null,
+    /** I2C bus of the optional status OLED; null turns it off. */
+    val oledBus: Int? = 1,
+    val oledAddress: Int = 0x3C,
 ) {
     companion object {
         /** Every key of the file; the BT_* ones other than BT_HELPER are only read by the Bluetooth helper. */
         val KEYS = setOf(
             "CAR_BT_NAME", "CAR_BT_ADDRESS", "PHONE_NAME", "BT_DISCOVERABLE", "BT_PIN", "BT_SCAN_SECONDS",
             "WIFI_INTERFACE", "VIDEO", "VIDEO_RESOLUTION", "STATE_DIR", "BT_HELPER", "RETRY_SECONDS", "LOG_FILE",
+            "OLED_I2C_BUS", "OLED_I2C_ADDRESS",
         )
         val RESOLUTIONS = mapOf(
             "800x480" to VideoCodecResolutionType.VIDEO_800x480,
@@ -98,11 +102,18 @@ data class WirelessConfig(
                 ?: throw IllegalArgumentException("RETRY_SECONDS must be 1..3600")
             val logFile = v["LOG_FILE"]?.let(Path::of)
             require(logFile == null || logFile.isAbsolute) { "LOG_FILE must be an absolute path" }
+            val oledBus = (v["OLED_I2C_BUS"] ?: "1").let { bus ->
+                if (bus.equals("off", ignoreCase = true)) null
+                else bus.toIntOrNull()?.takeIf { it in 0..255 } ?: throw IllegalArgumentException("OLED_I2C_BUS must be a bus number or off")
+            }
+            val oledAddress = (v["OLED_I2C_ADDRESS"] ?: "0x3C").let {
+                if (it.startsWith("0x", ignoreCase = true)) it.substring(2).toIntOrNull(16) else it.toIntOrNull()
+            }?.takeIf { it in 0x03..0x77 } ?: throw IllegalArgumentException("OLED_I2C_ADDRESS must be 0x03..0x77, for example 0x3C")
             return WirelessConfig(
                 carName, carAddress?.uppercase(), v["PHONE_NAME"] ?: "AAscreen", wifi,
                 Path.of(v["VIDEO"] ?: "/opt/aascreen/share/test-pattern.h264"), resolution,
                 Path.of(v["STATE_DIR"] ?: "/var/lib/aascreen"), Path.of(v["BT_HELPER"] ?: "/opt/aascreen/bin/aascreen-bt"), retry,
-                logFile,
+                logFile, oledBus, oledAddress,
             )
         }
     }
@@ -151,6 +162,19 @@ class BluetoothLink private constructor(private val process: Process, val carAdd
         fun connectedLine(line: String): Pair<String, String>? =
             CONNECTED.matchEntire(line.trim())?.let { it.groupValues[1].uppercase() to it.groupValues[2].uppercase() }
 
+        /** A short status display text for a helper log line; null for lines not worth showing. */
+        fun displayStatus(line: String): String? = when {
+            line.startsWith("Scanning ") -> "Searching for the car (put it in pairing mode)"
+            line.matches(Regex("^Car .* not found$")) -> "Car not found"
+            line.startsWith("Pairing with ") -> "Pairing: confirm the code on the car"
+            line.startsWith("Pairing failed") -> "Pairing failed"
+            line.startsWith("Car not reachable") || line.startsWith("Still waiting for the car") -> "Waiting for the car (on and in range?)"
+            line.startsWith("The car does not list the Android Auto") -> "Enable wireless Android Auto in the car"
+            line.startsWith("Connecting to the car's Android Auto") -> "Connecting to the Android Auto service"
+            line.startsWith("Android Auto connection failed") -> "Android Auto service connection failed"
+            else -> null
+        }
+
         /**
          * Starts the helper and waits until it is connected to the car's Android Auto service. The
          * helper waits for an unreachable car by itself, so by default there is no time limit.
@@ -162,7 +186,11 @@ class BluetoothLink private constructor(private val process: Process, val carAdd
                 runCatching {
                     process.errorStream.bufferedReader().forEachLine { line ->
                         val addresses = connectedLine(line)
-                        if (addresses != null && !connected.isDone) connected.complete(addresses) else println("bt: $line")
+                        if (addresses != null && !connected.isDone) connected.complete(addresses)
+                        else {
+                            println("bt: $line")
+                            displayStatus(line)?.let { StatusDisplay.show("Bluetooth", it) }
+                        }
                     }
                 }
                 connected.completeExceptionally(IOException("Bluetooth helper exited with status ${process.waitFor()}"))
@@ -195,6 +223,7 @@ class CarWifi(
             ?: return failed("unsupported Wi-Fi security ${credentials.security}", null)
         if (credentials.password.any { it == '\n' || it == '\r' }) return failed("the Wi-Fi password contains a line break", null)
         println("Joining the car's Wi-Fi $credentials on $iface")
+        StatusDisplay.show("Wi-Fi", "Joining ${credentials.ssid}")
         run(listOf("nmcli", "connection", "delete", "id", CONNECTION))
         run(add).let { if (it.status != 0) return failed("nmcli could not create the connection", it) }
         val up = mutableListOf("nmcli", "--wait", "45", "connection", "up", "id", CONNECTION)
@@ -218,6 +247,7 @@ class CarWifi(
         val (local, gateway) = parseIp4(run(listOf("nmcli", "-g", "IP4.ADDRESS,IP4.GATEWAY", "device", "show", iface)).output)
         localAddress = local
         println("On the car's Wi-Fi: address ${local ?: "?"}, gateway ${gateway ?: "?"}")
+        StatusDisplay.show("Wi-Fi", "Connected, address ${local ?: "?"}")
         return JoinResult.Joined(local, gateway)
     }
 
@@ -229,6 +259,7 @@ class CarWifi(
     private fun failed(message: String, result: CommandResult?): JoinResult.Failed {
         val text = message + (result?.output?.takeIf { it.isNotEmpty() }?.let { ": $it" } ?: "")
         println("Wi-Fi: $text")
+        StatusDisplay.show("Wi-Fi failed", message)
         return JoinResult.Failed(WppStatus.WIFI_NETWORK_UNAVAILABLE, text)
     }
 
@@ -286,11 +317,11 @@ class CarWifi(
                 if (ours) "ssid=\"$ssid\" bssid=$bssid $frequency signal $signal" else null
             }
 
-        fun runCommand(command: List<String>): CommandResult {
+        fun runCommand(command: List<String>, timeoutSeconds: Long = 90): CommandResult {
             val process = ProcessBuilder(command).redirectErrorStream(true).start()
             process.outputStream.close()
             val output = CompletableFuture.supplyAsync { process.inputStream.bufferedReader().readText() }
-            if (!process.waitFor(90, TimeUnit.SECONDS)) {
+            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
                 return CommandResult(-1, "${command.take(3).joinToString(" ")} timed out")
             }
@@ -313,6 +344,13 @@ object Wireless {
                 .onSuccess { println("Logging to $file") }
                 .onFailure { println("Warning: cannot write the log file $file: ${it.message}") }
         }
+        config.oledBus?.let { bus ->
+            val oled = Oled(bus, config.oledAddress)
+            StatusDisplay.install(oled)
+            oled.start()
+            Runtime.getRuntime().addShutdownHook(Thread { oled.finish("AAscreen", "Stopped") })
+        }
+        StatusDisplay.show("AAscreen", "Starting")
         val units = loadVideo(config.video)
         Files.createDirectories(config.stateDir)
         val identity = Credentials.phoneIdentity(config.stateDir)
@@ -321,10 +359,13 @@ object Wireless {
         println("Wireless mode: car ${config.carName ?: config.carAddress}, Wi-Fi ${config.wifiInterface}, ${units.frames.size} frames")
         var phoneStartDelayMs = 0L
         while (true) {
+            var problem: String? = null
+            StatusDisplay.show("Bluetooth", "Connecting to ${config.carName ?: config.carAddress}")
             val outcome = try {
                 attempt(config, configFile, units, identity, pins, instanceId, phoneStartDelayMs)
             } catch (e: WirelessBootstrapException) {
                 println("Wireless setup failed: ${e.message}")
+                problem = e.message
                 when {
                     e.setupRestarted -> Outcome.RESTART
                     e.noStartRequest -> Outcome.WAIT_FOR_PHONE_START
@@ -332,10 +373,14 @@ object Wireless {
                 }
             } catch (e: Exception) {
                 println("Wireless attempt failed: ${e.message ?: e.javaClass.simpleName}")
+                problem = e.message ?: e.javaClass.simpleName
                 Outcome.RETRY
             }
             phoneStartDelayMs = if (outcome == Outcome.WAIT_FOR_PHONE_START) WirelessBootstrap.PHONE_START_DELAY_MS else 0
-            if (outcome != Outcome.RESTART) Thread.sleep(config.retrySeconds * 1000)
+            if (outcome != Outcome.RESTART) {
+                StatusDisplay.show("Retry in ${config.retrySeconds} s", problem ?: "Disconnected from the car")
+                Thread.sleep(config.retrySeconds * 1000)
+            }
         }
     }
 
@@ -344,6 +389,7 @@ object Wireless {
         pins: PinStore, instanceId: String, phoneStartDelayMs: Long,
     ): Outcome = BluetoothLink.open(config.btHelper, configFile).use { link ->
         println("Bluetooth link to ${link.carAddress} up (adapter ${link.localAddress})")
+        StatusDisplay.show("Bluetooth", "Connected, waiting for the car's Wi-Fi details")
         val wifi = CarWifi(config.wifiInterface, config.stateDir)
         val projection = AtomicReference<Projection?>()
         val ending = AtomicBoolean(false)
@@ -352,6 +398,7 @@ object Wireless {
             override fun connectWifi(credentials: WifiCredentials) = wifi.join(credentials)
 
             override fun onReady(ip: String, port: Int) {
+                StatusDisplay.show("Android Auto", "Connecting to the head unit $ip:$port")
                 thread(name = "aap-connect", isDaemon = true) {
                     try {
                         val socket = connect(ip, port, wifi.localAddress)
@@ -363,6 +410,7 @@ object Wireless {
                             SocketTransport(socket), identity, PhoneDescription(config.phoneName, config.phoneName, instanceId = instanceId),
                             SessionOptions(pins = pins, peerKey = link.carAddress, trustOnFirstUse = true), units, config.resolution,
                             Projection.CarServices(link.localAddress), onClosed = { bootstrap.close() },
+                            onRunning = { StatusDisplay.show("Android Auto", "Connected to ${config.carName ?: link.carAddress}") },
                         )
                         synchronized(projection) {
                             if (ending.get()) {

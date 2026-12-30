@@ -166,6 +166,26 @@ Settings (`/etc/aascreen/aascreen.conf`, restart both services after a change):
 | `VIDEO` / `VIDEO_RESOLUTION` | H.264 stream and its size: `800x480`, `1280x720` (default) or `1920x1080`. |
 | `RETRY_SECONDS` | Pause between connection attempts (10). |
 | `LOG_FILE` | Timestamped debug log file; empty (default) keeps the output in the systemd journal only. |
+| `OLED_I2C_BUS` / `OLED_I2C_ADDRESS` | Optional status OLED: I2C bus (`1`, default) or `off`, and address (`0x3C`). |
+
+### Status display (optional)
+
+A 0.96" 128x64 SSD1306 I2C OLED, for example the GM009605 board, shows the current step:
+Bluetooth, pairing, Wi-Fi, Android Auto session, and errors with the next retry. Connect it to the
+Raspberry Pi header:
+
+| OLED pin | Raspberry Pi pin |
+| --- | --- |
+| `VDD` (VCC) | pin 1 (3.3 V) |
+| `GND` | pin 6 (GND) |
+| `SCK` (SCL) | pin 5 (GPIO3, SCL) |
+| `SDA` | pin 3 (GPIO2, SDA) |
+
+The installer installs `i2c-tools`, enables I2C with `raspi-config` (a reboot may be needed the
+first time) and adds `aascreen` to the `i2c` group. Check the display with `i2cdetect -y 1`; it
+usually answers at `3c`. The display is optional: without it, or when it is unplugged, the service
+works the same and logs `Status display not available` once. A display plugged in later shows the
+status within a few seconds. Set `OLED_I2C_BUS=off` to turn it off.
 
 Pair either from the car or from the Raspberry Pi:
 
