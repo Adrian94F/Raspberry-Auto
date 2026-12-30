@@ -151,8 +151,11 @@ class BluetoothLink private constructor(private val process: Process, val carAdd
         fun connectedLine(line: String): Pair<String, String>? =
             CONNECTED.matchEntire(line.trim())?.let { it.groupValues[1].uppercase() to it.groupValues[2].uppercase() }
 
-        /** Starts the helper and waits until it is connected to the car's Android Auto service. */
-        fun open(helper: Path, config: Path, timeoutMs: Long = 180_000): BluetoothLink {
+        /**
+         * Starts the helper and waits until it is connected to the car's Android Auto service. The
+         * helper waits for an unreachable car by itself, so by default there is no time limit.
+         */
+        fun open(helper: Path, config: Path, timeoutMs: Long? = null): BluetoothLink {
             val process = ProcessBuilder(helper.toString(), "connect", "--config", config.toString()).start()
             val connected = CompletableFuture<Pair<String, String>>()
             thread(name = "bt-helper", isDaemon = true) {
@@ -165,7 +168,7 @@ class BluetoothLink private constructor(private val process: Process, val carAdd
                 connected.completeExceptionally(IOException("Bluetooth helper exited with status ${process.waitFor()}"))
             }
             try {
-                val (car, local) = connected.get(timeoutMs, TimeUnit.MILLISECONDS)
+                val (car, local) = if (timeoutMs == null) connected.get() else connected.get(timeoutMs, TimeUnit.MILLISECONDS)
                 return BluetoothLink(process, car, local)
             } catch (e: Exception) {
                 process.destroyForcibly()

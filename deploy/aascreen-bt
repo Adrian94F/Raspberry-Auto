@@ -57,6 +57,9 @@ UUID_NAMES = {
 # Device properties logged when they change (RSSI and the like are left out).
 LOGGED_PROPERTIES = ("Name", "Paired", "Bonded", "Trusted", "Blocked", "Connected", "ServicesResolved", "LegacyPairing", "UUIDs")
 
+# Seconds between pages of an unreachable car; meanwhile the car connecting by itself is noticed within a second.
+RETRY_DELAYS = (5, 10, 20, 40, 60)
+
 EXIT_NOT_FOUND = 2
 EXIT_PAIRING = 3
 EXIT_CONNECT = 4
@@ -143,6 +146,24 @@ def device_state(properties):
 
 def dbus_error(error):
     return f"{error.get_dbus_name()}: {error.get_dbus_message()}"
+
+
+def classify_error(name, message):
+    """How to react to a failed BlueZ connect: connected, busy, unreachable, forgotten (car lost the pairing) or failed."""
+    text = f"{name} {message}".lower()
+    if "already-connected" in text or "alreadyconnected" in text:
+        return "connected"
+    if "key-missing" in text:
+        return "forgotten"
+    if "inprogress" in text or "busy" in text:
+        return "busy"
+    if any(marker in text for marker in ("page-timeout", "host is down", "connection-refused", "noreply", "timed out")):
+        return "unreachable"
+    return "failed"
+
+
+def retry_delay(attempt):
+    return RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
 
 
 def describe(config):
@@ -465,25 +486,85 @@ def run_connect(config):
             return EXIT_PAIRING
     bluez.set(path, DEVICE, "Trusted", dbus.Boolean(True))
 
-    if not bluez.device_properties(path).get("Connected"):
-        log("Connecting the car's hands-free profile")
+    def connected():
         try:
-            bluez.call(methods.Connect, timeout=30)
-        except dbus.DBusException as error:
-            log(f"Hands-free connection failed ({dbus_error(error)}); trying Android Auto anyway")
+            return bool(bluez.device_properties(path).get("Connected"))
+        except dbus.DBusException:
+            return False
 
-    properties = bluez.device_properties(path)
-    log(f"Car {describe_device(properties)}: {device_state(properties)}")
-    if AA_WIRELESS_UUID not in [str(uuid).lower() for uuid in properties.get("UUIDs", [])]:
-        log("The car does not list the Android Auto wireless service yet (is wireless Android Auto enabled in the car?)")
-    log("Connecting to the car's Android Auto wireless service")
-    started = time.monotonic()
-    try:
-        bluez.call(methods.ConnectProfile, AA_WIRELESS_UUID, timeout=45)
-    except dbus.DBusException as error:
-        log(f"Android Auto connection failed after {time.monotonic() - started:.1f} s: {dbus_error(error)}")
-        return EXIT_CONNECT
-    log(f"Android Auto service connected in {time.monotonic() - started:.1f} s")
+    def attempt(method, *args, timeout):
+        try:
+            bluez.call(method, *args, timeout=timeout)
+            return "ok", None
+        except dbus.DBusException as error:
+            return classify_error(error.get_dbus_name() or "", error.get_dbus_message() or ""), dbus_error(error)
+
+    away = {"since": None, "reported": 0.0, "tries": 0}
+
+    def wait_for_car(reason):
+        """Waits until the car connects by itself, or until it is time to page it again."""
+        now = time.monotonic()
+        if away["since"] is None:
+            away.update(since=now, reported=now)
+            log(f"Car not reachable ({reason}); waiting until it is on and in range")
+        elif now - away["reported"] >= 600:
+            away["reported"] = now
+            log(f"Still waiting for the car ({away['tries']} tries in {(now - away['since']) / 60:.0f} min)")
+        delay = retry_delay(away["tries"])
+        away["tries"] += 1
+        bluez.wait_for(connected, delay)
+
+    def forget(reason):
+        log(f"The car no longer has the pairing ({reason}); removing it, so the next attempt pairs again")
+        dbus.Interface(bluez.bus.get_object(BLUEZ, adapter_path), ADAPTER).RemoveDevice(path)
+        return EXIT_PAIRING
+
+    reported = set()
+    busy = 0
+    while True:
+        if not connected():
+            kind, error = attempt(methods.Connect, timeout=30)
+            if kind == "unreachable":
+                wait_for_car(error)
+                continue
+            if kind == "forgotten":
+                return forget(error)
+            if kind == "busy":
+                # Usually the car connecting to us at the same moment: let it finish.
+                busy += 1
+                if busy > 10:
+                    log(f"Car connection still busy ({error}); giving up this attempt")
+                    return EXIT_CONNECT
+                log(f"Car connection busy ({error}); waiting for it")
+                if not bluez.wait_for(connected, 10):
+                    continue
+            elif kind == "failed" and error not in reported:
+                reported.add(error)
+                log(f"Hands-free connection failed ({error}); trying Android Auto anyway")
+        if away["since"] is not None:
+            log(f"Car reachable again after {(time.monotonic() - away['since']) / 60:.1f} min")
+            away.update(since=None, tries=0)
+
+        properties = bluez.device_properties(path)
+        log(f"Car {describe_device(properties)}: {device_state(properties)}")
+        if AA_WIRELESS_UUID not in [str(uuid).lower() for uuid in properties.get("UUIDs", [])]:
+            log("The car does not list the Android Auto wireless service yet (is wireless Android Auto enabled in the car?)")
+        log("Connecting to the car's Android Auto wireless service")
+        started = time.monotonic()
+        kind, error = attempt(methods.ConnectProfile, AA_WIRELESS_UUID, timeout=45)
+        if kind in ("ok", "connected"):
+            log(f"Android Auto service connected in {time.monotonic() - started:.1f} s")
+            break
+        log(f"Android Auto connection failed after {time.monotonic() - started:.1f} s: {error}")
+        if kind == "unreachable":
+            wait_for_car(error)
+        elif kind == "forgotten":
+            return forget(error)
+        elif kind == "busy" and busy < 10:
+            busy += 1
+            bluez.wait_for(lambda: None, 2)
+        else:
+            return EXIT_CONNECT
     if "fd" not in link and not bluez.wait_for(lambda: "fd" in link, 5):
         log("BlueZ connected but handed over no socket")
         return EXIT_CONNECT
